@@ -136,3 +136,8 @@ def client(patched_paths):
 
     with TestClient(server.app) as test_client:
         yield test_client
+    # The data-dir monkeypatch is undone after this fixture. A job still
+    # running here would fall through to the real PhotoSearch directory.
+    server.index_job.join(timeout=10)
+    if server.index_job.alive():
+        raise RuntimeError("index job still running after the test")
