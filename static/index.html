@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Photo search</title>
+<style>
+  :root {
+    --bg: #E8EBEE;
+    --surface: #F7F8F9;
+    --ink: #1A2129;
+    --muted: #5B6672;
+    --accent: #1F6F8B;
+    --line: #C9D0D6;
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14181D;
+      --surface: #1D232A;
+      --ink: #E5E9ED;
+      --muted: #9AA5B0;
+      --accent: #72B8D1;
+      --line: #2E363F;
+      color-scheme: dark;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font: 16px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+  }
+  header {
+    position: sticky; top: 0; z-index: 2;
+    background: var(--bg);
+    padding: 28px 24px 16px;
+  }
+  .search {
+    display: block; width: 100%; max-width: 900px;
+    font: 600 clamp(28px, 5vw, 48px)/1.1 -apple-system, BlinkMacSystemFont, "SF Pro Display", system-ui, sans-serif;
+    letter-spacing: -0.02em;
+    color: var(--ink);
+    background: transparent;
+    border: 0;
+    border-bottom: 2px solid var(--line);
+    padding: 4px 0 10px;
+  }
+  .search::placeholder { color: var(--muted); opacity: 0.7; }
+  .search:focus { outline: none; border-bottom-color: var(--accent); }
+  .status { margin: 10px 0 0; color: var(--muted); font-size: 14px; min-height: 21px; }
+  main { padding: 8px 24px 48px; }
+  .grid { columns: 4 240px; column-gap: 10px; }
+  .tile {
+    display: block; width: 100%; margin: 0 0 10px; padding: 0;
+    border: 0; border-radius: 6px; overflow: hidden;
+    background: var(--surface); cursor: zoom-in;
+    break-inside: avoid;
+  }
+  .tile img { display: block; width: 100%; height: auto; }
+  .tile:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  .empty { max-width: 520px; color: var(--muted); padding-top: 40px; }
+  .empty p { margin: 0 0 8px; }
+  .hint { color: var(--ink); cursor: pointer; text-decoration: underline; text-decoration-color: var(--line); text-underline-offset: 3px; background: none; border: 0; padding: 0; font: inherit; }
+  .hint:hover { text-decoration-color: var(--accent); }
+  dialog {
+    border: 0; padding: 0; max-width: min(1200px, 94vw); max-height: 94vh;
+    background: var(--surface); color: var(--ink); border-radius: 8px;
+  }
+  dialog::backdrop { background: rgb(10 12 15 / 0.82); }
+  dialog img { display: block; max-width: 100%; max-height: 82vh; margin: 0 auto; }
+  .meta { padding: 12px 16px; font-size: 14px; color: var(--muted); display: flex; gap: 16px; flex-wrap: wrap; }
+  .meta strong { color: var(--ink); font-weight: 600; }
+  @media (prefers-reduced-motion: no-preference) {
+    .tile img { transition: opacity 0.2s; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <label for="q" class="visually-hidden" style="position:absolute;left:-9999px">Search your photos</label>
+  <input id="q" class="search" type="search" placeholder="Describe a photo" autocomplete="off" autofocus>
+  <p class="status" id="status" aria-live="polite"></p>
+</header>
+<main>
+  <div class="grid" id="grid"></div>
+  <div class="empty" id="empty" hidden>
+    <p>Type what's in the photo, the way you'd describe it to a friend.</p>
+    <p>Try <button class="hint">dog on a beach</button>, <button class="hint">birthday cake with candles</button>, or <button class="hint">handwritten notes</button>.</p>
+  </div>
+</main>
+<dialog id="viewer">
+  <img id="viewerImg" alt="">
+  <div class="meta" id="viewerMeta"></div>
+</dialog>
+<script>
+  const q = document.getElementById("q");
+  const grid = document.getElementById("grid");
+  const statusEl = document.getElementById("status");
+  const empty = document.getElementById("empty");
+  const viewer = document.getElementById("viewer");
+  const viewerImg = document.getElementById("viewerImg");
+  const viewerMeta = document.getElementById("viewerMeta");
+  let timer = null, seq = 0;
+
+  const fmtDate = iso => iso
+    ? new Date(iso).toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" })
+    : "Unknown date";
+
+  async function showStats() {
+    const r = await fetch("/api/stats").then(r => r.json());
+    statusEl.textContent = r.total
+      ? `${r.total.toLocaleString()} photos indexed`
+      : "No photos indexed yet. Run python index.py, then reload this page.";
+    empty.hidden = r.total === 0;
+  }
+
+  async function run(text) {
+    const mine = ++seq;
+    if (!text.trim()) { grid.replaceChildren(); showStats(); return; }
+    empty.hidden = true;
+    statusEl.textContent = "Searching…";
+    try {
+      let response;
+      try {
+        response = await fetch(`/api/search?q=${encodeURIComponent(text)}`);
+      } catch (err) {
+        throw new Error(`${err.message}. Check that server.py is running.`);
+      }
+      if (!response.ok) {
+        let detail = `Server returned ${response.status}. Check that server.py is running.`;
+        try {
+          const body = await response.json();
+          if (body && body.detail) detail = body.detail;
+        } catch (err) { /* keep the status line */ }
+        throw new Error(detail);
+      }
+      const r = await response.json();
+      if (mine !== seq) return;  // a newer search started
+      statusEl.textContent = `Best ${r.results.length} matches out of ${r.total.toLocaleString()} photos`;
+      grid.replaceChildren(...r.results.map(tile));
+    } catch (e) {
+      statusEl.textContent = `Search failed: ${e.message}`;
+    }
+  }
+
+  function tile(p) {
+    const b = document.createElement("button");
+    b.className = "tile";
+    b.setAttribute("aria-label", `Open photo from ${fmtDate(p.date)}`);
+    const img = document.createElement("img");
+    img.src = `/thumbs/${p.uuid}.jpg`;
+    img.loading = "lazy";
+    img.alt = p.labels.length ? p.labels.slice(0, 4).join(", ") : "";
+    b.append(img);
+    b.addEventListener("click", () => openViewer(p));
+    return b;
+  }
+
+  function openViewer(p) {
+    const thumb = `/thumbs/${p.uuid}.jpg`;
+    const full = `/api/image/${p.uuid}`;
+    viewerImg.alt = p.labels.length ? p.labels.slice(0, 4).join(", ") : `Photo from ${fmtDate(p.date)}`;
+    viewerImg.dataset.uuid = p.uuid;
+    viewerImg.src = thumb;
+    const pre = new Image();
+    pre.onload = () => {
+      // Ignore a late load after the user opened a different photo.
+      if (viewerImg.dataset.uuid === p.uuid) viewerImg.src = full;
+    };
+    pre.src = full;
+    viewerMeta.innerHTML = "";
+    const add = (label, value) => {
+      const span = document.createElement("span");
+      const s = document.createElement("strong");
+      s.textContent = label + " ";
+      span.append(s, value);
+      viewerMeta.append(span);
+    };
+    add("Taken", fmtDate(p.date));
+    if (p.labels.length) add("Apple labels", p.labels.join(", "));
+    add("Match", p.score.toFixed(3));
+    viewer.showModal();
+  }
+
+  viewer.addEventListener("click", e => { if (e.target === viewer) viewer.close(); });
+  q.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(() => run(q.value), 250); });
+  q.addEventListener("keydown", e => { if (e.key === "Enter") { clearTimeout(timer); run(q.value); } });
+  document.querySelectorAll(".hint").forEach(h => h.addEventListener("click", () => { q.value = h.textContent; run(q.value); }));
+  showStats();
+</script>
+</body>
+</html>
