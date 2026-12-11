@@ -1,0 +1,7 @@
+osxphotos
+requests
+pillow
+pillow-heif
+fastapi
+uvicorn[standard]
+numpy

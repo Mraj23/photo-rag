@@ -1,0 +1,22 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local PhotoSearch data. The real files live in
+# ~/Library/Application Support/PhotoSearch/; this only covers a checkout
+# someone pointed at the repo by mistake.
+photosearch.db
+photosearch.db-wal
+photosearch.db-shm
+thumbs/
+index.version
+index.lock
+
+# OS
+.DS_Store
