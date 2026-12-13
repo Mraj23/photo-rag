@@ -61,6 +61,27 @@ def test_pick_file_and_needs_work(tmp_path):
     empty = FakePhoto("d", tmp_path / "nope.jpg", path_derivatives=[tmp_path / "also-missing.jpg"])
     assert index.pick_file(empty) == (None, None)
 
+    # Edited file missing, original still on disk: use the original, not a preview.
+    missing_edit = tmp_path / "edit-missing.jpg"
+    original_only = FakePhoto("edit-gone", original, hasadjustments=True, path_edited=missing_edit)
+    assert index.pick_file(original_only) == (str(original), 0)
+
+    # path_derivatives wins when it names a file, even if another preview attr is larger.
+    thumb_attr = write_jpeg(tmp_path / "thumb-attr.jpg", size=(120, 120), color=(1, 1, 1))
+    assert thumb_attr.stat().st_size > small.stat().st_size
+    prefer_deriv = FakePhoto("prefer", tmp_path / "missing.jpg", path_derivatives=[small])
+    prefer_deriv.path_thumbnail = str(thumb_attr)
+    assert index.pick_file(prefer_deriv) == (str(small), 1)
+
+    # No derivative list: fall back to whatever thumbnail path the photo exposes.
+    listed = [
+        write_jpeg(tmp_path / "prev-small.jpg", size=(6, 6), color=(2, 2, 2)),
+        write_jpeg(tmp_path / "prev-large.jpg", size=(70, 70), color=(2, 2, 2)),
+    ]
+    alt = FakePhoto("alt", tmp_path / "missing.jpg", path_derivatives=[])
+    alt.path_preview = [str(p) for p in listed]
+    assert index.pick_file(alt) == (str(listed[1]), 1)
+
     mod = "2024-06-01T15:30:00+00:00"
     assert index.needs_work(None, mod, 0) is True
     assert index.needs_work((mod, 0, MODEL_ID), mod, 0) is False
@@ -232,11 +253,12 @@ def test_lock_stops_overlapping_run(tmp_path, capsys):
             time.sleep(0.05)
         else:
             raise AssertionError("lock holder did not start")
-        index.main([])
+        result = index.main([])
     finally:
         proc.kill()
         proc.wait(timeout=5)
 
+    assert result == {"busy": True}
     assert "Another index run is in progress; exiting." in capsys.readouterr().out
     assert not db.DB_PATH.exists()
 
@@ -355,3 +377,44 @@ def test_null_location_labels_and_missing_modified_date(ollama, library, tmp_pat
     assert rows["coords"][5] is None and rows["coords"][6] is None
     assert rows["coords"][4] == taken.isoformat()
     assert rows["coords"][3] == taken.isoformat()
+
+
+def test_thumbnail_only_photo_is_indexed_then_upgraded(ollama, library, tmp_path):
+    original = tmp_path / "original.jpg"  # not downloaded yet
+    thumb = write_jpeg(tmp_path / "local-thumb.jpg", size=(64, 48), color=(12, 80, 200))
+    photo = FakePhoto("icloud", original, path_derivatives=[])
+    photo.path_thumbnail = str(thumb)
+    library.photos_list.append(photo)
+
+    index.main([])
+    uuid, path, is_deriv, *_ = _rows()[0]
+    assert uuid == "icloud"
+    assert path == str(thumb)
+    assert is_deriv == 1
+    assert (db.THUMB_DIR / "icloud.jpg").exists()
+    assert len(_image_calls(ollama)) == 1
+
+    # The thumbnail is already embedded. A later run leaves it alone.
+    index.main([])
+    assert len(_image_calls(ollama)) == 1
+    assert _rows()[0][1] == str(thumb)
+    assert _rows()[0][2] == 1
+
+    write_jpeg(original, size=(400, 300), color=(200, 180, 20))
+    index.main([])
+    _, path, is_deriv, *_, blob, _ = _rows()[0]
+    assert path == str(original)
+    assert is_deriv == 0
+    assert len(_image_calls(ollama)) == 2
+    _unit(blob)
+
+
+def test_pick_file_stays_clean_on_mocks(tmp_path):
+    from unittest.mock import Mock
+
+    photo = Mock(spec=["uuid", "path", "path_edited", "hasadjustments", "path_derivatives"])
+    photo.path = str(tmp_path / "missing.jpg")
+    photo.path_edited = None
+    photo.hasadjustments = False
+    photo.path_derivatives = []
+    assert index.pick_file(photo) == (None, None)

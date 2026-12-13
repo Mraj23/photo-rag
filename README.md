@@ -10,23 +10,24 @@ The size target is 10k to 50k photos. At that size a brute-force scan of one num
 
 ```
  Photos.photoslibrary ──(osxphotos, read-only)──▶ index.py ──▶ photosearch.db  (vectors + metadata)
-                                                     │       └▶ thumbs/<uuid>.jpg
-                    Ollama (localhost:11434) ◀─────┤ └ touches index.version when done
-                    embeddinggemma-2       ◀───┐                     │
+                                                     ▲       └▶ thumbs/<uuid>.jpg
+                    Ollama (localhost:11434) ◀───────┤ └ touches index.version when done
+                    embeddinggemma-2         ◀───┐                     │
  browser ◀── static/index.html ◀── server.py ──┘◀── reloads vectors when index.version changes
+                                      │
+                                      └── POST /api/index runs index.py in the background
 ```
 
-Ollama runs the model for both processes. Neither Python process loads model weights, so the virtualenv stays small and there is no PyTorch install.
+Ollama runs the model for both the indexer and the search server. Neither loads model weights, so the virtualenv stays small and there is no PyTorch install.
 
-The indexer and the server are separate processes. They share nothing except the data directory. A long indexing run never blocks search. The server picks up new photos on the next query after a run finishes.
+`python index.py` is its own process. **Index now** runs that same indexer on a background thread inside the server. Either way the two sides share nothing except the data directory, and a run does not block search. The server picks up new photos on the next query after a run finishes and updates `index.version`.
 
 ```
 db.py            paths, schema, connection helper
 embedder.py      Ollama /api/embed client (shared by the indexer and the server)
-index.py         incremental indexer
-server.py        FastAPI search API and static files
+index.py         incremental indexer (CLI and the server's background job)
+server.py        FastAPI search API, on-demand indexing, and static files
 static/index.html
-launchd/com.you.photosearch.index.plist   example hourly job, with placeholder paths
 ```
 
 Data lives outside the repo, in `~/Library/Application Support/PhotoSearch/`: `photosearch.db`, `thumbs/`, `index.version`, and `index.lock`.
@@ -61,9 +62,11 @@ pip install -r requirements.txt
 
 That installs `osxphotos`, `requests`, `pillow`, `pillow-heif`, `fastapi`, `uvicorn[standard]`, and `numpy`.
 
-**Full Disk Access.** `osxphotos` reads the library's internal database, and macOS blocks that by default. Open System Settings → Privacy & Security → Full Disk Access and add your terminal app (Terminal, iTerm, or whatever you use). The scheduled job needs the Python binary as well. That is covered under [Keep it updated](#keep-it-updated).
+**Full Disk Access.** `osxphotos` reads the library's internal database, and macOS blocks that by default. Open System Settings → Privacy & Security → Full Disk Access and add your terminal app (Terminal, iTerm, or whatever you use). That covers both `python index.py` and a server you start from the same terminal. A server started by launchd does not inherit it; that case is under [Keep it updated](#keep-it-updated).
 
-**iCloud originals.** If Photos is set to "Optimize Mac Storage", many originals are not on disk. The indexer falls back to the largest local preview Photos keeps (`path_derivatives`). It marks those rows `is_derivative = 1` and re-embeds them once the original shows up. The embedder shrinks every image to 768px on the long side before sending it, so preview-quality embeddings should search almost as well as full-resolution ones. Photos with neither an original nor a preview on disk are skipped and counted in the run summary.
+**Thumbnails when the full photo is not downloaded.** If Photos is set to "Optimize Mac Storage", the original — and the edited file, when there is one — may not be on disk. The indexer then uses a local preview. It picks the largest file in `path_derivatives` that exists. When that list is empty, it checks any other thumbnail or preview path osxphotos exposes (for example `path_thumbnail` or `path_preview`). Those rows are stored with `is_derivative = 1`, embedded, and given a JPEG thumbnail immediately, so they are searchable before the full photo is downloaded. A later run upgrades them to the full file once it is on disk and re-embeds. The embedder shrinks every image to 768px on the long side, so a preview searches about as well as the original. Photos with no local file at all are skipped and counted in the run summary.
+
+If iCloud removes the source file after a photo was indexed, `/api/image/{uuid}` does not 404. It serves the cached thumbnail in `thumbs/<uuid>.jpg`. An unknown UUID still 404s, and so does a photo whose source file and cached thumbnail are both missing.
 
 **Treat the library as read-only.** Nothing here writes to `Photos.photoslibrary`, and nothing should. Don't open the library's SQLite file with your own connection.
 
@@ -78,7 +81,7 @@ python index.py                          # full library
 uvicorn server:app --host 127.0.0.1 --port 8000
 ```
 
-Open http://127.0.0.1:8000.
+Open http://127.0.0.1:8000. Once the server is up, **Index now** on that page runs the indexer for you. The terminal commands above do the same work.
 
 The first full run is the slow one. There are no reliable throughput numbers for EmbeddingGemma 2 through Ollama yet, so time the album run and extrapolate. The indexer prints photos per second as it goes. HEIC decoding on the Python side is often a real share of the time too. If it is slow, try a larger `BATCH_SIZE` in `index.py` before anything else. Later runs only touch what changed and usually finish in seconds.
 
@@ -86,23 +89,40 @@ The page is a search box, a masonry grid of thumbnails, and a click-to-enlarge v
 
 ## Keep it updated
 
-Run the indexer hourly with launchd. An example plist is `launchd/com.you.photosearch.index.plist`. Copy it to `~/Library/LaunchAgents/com.you.photosearch.index.plist` and replace the placeholder paths (`/Users/you/photosearch` is the project directory, and the Python path is that directory's `.venv/bin/python`):
+Indexing is on demand. Nothing runs on a timer.
+
+With the server up, use **Index now** (it reads **Re-index** once the library has been indexed). The button calls `POST /api/index`, stays disabled while the job runs, and polls `GET /api/index/status` until the job succeeds or fails. It then refreshes the photo count. If a search is already on screen, it runs that search again. The server reloads its in-memory vectors when `index.version` changes, so the new photos are searchable without a restart.
+
+`POST /api/index` returns as soon as the run has been accepted. The body may be empty. An optional album limits the run, either as JSON (`{"album": "Favorites"}`) or as a query parameter (`?album=Favorites`). Omit it to index the whole library. The response is `202 Accepted` when a run starts, and `409 Conflict` with `{"detail": "An index job is already running"}` when one is already in progress.
+
+`GET /api/index/status` describes the latest job. The same object is on `GET /api/stats` as `index`:
+
+| Field | Meaning |
+|---|---|
+| `state` | `idle`, `running`, `succeeded`, or `failed` |
+| `started_at`, `finished_at` | UTC timestamps, or null |
+| `album` | The album for this run, or null for the whole library |
+| `summary` | Counts from the run, once it finishes |
+| `error` | The last error, when the run failed |
+
+The CLI is the same indexer:
 
 ```bash
-cp launchd/com.you.photosearch.index.plist ~/Library/LaunchAgents/
-# edit the three paths, then:
-launchctl load ~/Library/LaunchAgents/com.you.photosearch.index.plist
+python index.py --album "Favorites"
+python index.py
 ```
 
-**The Full Disk Access gotcha.** Under launchd the job does not inherit your terminal's permission, so the first scheduled run will fail to open the library. Grant Full Disk Access to the real Python binary. The venv's `python` is a symlink, so find the real one and add that path in System Settings:
+A file lock (`index.lock`) covers every run, whether it started from the button, the API, or the CLI. A second run does not start. The CLI prints `Another index run is in progress; exiting.` The API returns 409 when it can see the lock or an in-process job. If the lock is taken in the gap after the 202, the job is recorded as failed with that same message.
+
+Ollama has to be running. If it is not, the job fails with `Can't reach Ollama` and does not write photo rows. Set Ollama to open at login (Ollama's settings, or System Settings → General → Login Items). A crash in the middle of a run is different: each batch is committed, so the next run continues with whatever already landed. Search keeps working during a run.
+
+**Full Disk Access for a launchd server.** A server you start from a terminal that already has Full Disk Access can index. launchd does not inherit that permission. Grant it to the real Python binary. The venv's `python` is a symlink, so find the real one and add that path in System Settings:
 
 ```bash
 .venv/bin/python -c "import os, sys; print(os.path.realpath(sys.executable))"
 ```
 
-Ollama also has to be running when the job fires. Set it to open at login (Ollama's settings, or System Settings → General → Login Items). If it is not running, the indexer exits with `Can't reach Ollama` in `/tmp/photosearch-index.log` and does not write photo rows. The next hourly run picks up from there. A crash in the middle of a run is different: each batch is committed, so the next run continues with whatever already landed.
-
-To leave the server up as well, use a second plist that runs uvicorn with `KeepAlive` instead of `StartInterval`. Bind it to loopback:
+To leave the server up, a launchd agent can run uvicorn with `KeepAlive`. Bind it to loopback. This does not schedule indexing. You still use the button, the API, or the CLI.
 
 ```xml
 <key>Label</key><string>com.you.photosearch.server</string>
@@ -126,7 +146,7 @@ To leave the server up as well, use a second plist that runs uvicorn with `KeepA
 |---|---|
 | New photo imported or synced | Embeds it, makes a thumbnail |
 | Photo edited (crop, filter) | `date_modified` changed, so it re-embeds from the edited file |
-| iCloud original finishes downloading | Upgrades it from preview to original |
+| iCloud original finishes downloading | Upgrades a thumbnail or preview (`is_derivative = 1`) to the full photo and re-embeds |
 | Photo deleted | Removes the row and thumbnail (full-library runs only; `--album` does not delete) |
 | You change `MODEL`, `DIM`, or the text prefix in `embedder.py` | `MODEL_ID` changes, so the next run re-embeds everything. It is resumable. |
 
@@ -136,7 +156,7 @@ A photo is re-embedded when any of these is true:
 
 - Its UUID is not in the database yet.
 - Its `date_modified` changed.
-- It was embedded from a preview and the original is now on disk.
+- It was embedded from a thumbnail or preview (`is_derivative = 1`) and the full photo is now on disk.
 - It was embedded with a different `MODEL_ID`.
 
 Text queries are prefixed with `task: search result | query: ` because EmbeddingGemma 2 was trained with instruction prefixes and Ollama sends text verbatim. Images are sent with no prefix. Ollama cannot decode HEIC, so Pillow (with `pillow-heif`) opens every file, applies EXIF rotation, shrinks the long side to 768px, and sends a JPEG. Ollama returns unit vectors; this client normalizes again so a truncated `dimensions` value (256 or 512) still makes the dot product a cosine.
@@ -147,7 +167,7 @@ The version file is how the server knows to reload. The database file's mtime is
 
 Bind the server to `127.0.0.1` only, as in the command above. It hands your photos to anyone who can reach the port, and there is no auth. Do not put it on `0.0.0.0` or behind a tunnel you do not control.
 
-`/api/image/{uuid}` only opens paths that are already stored in the database. The UUID in the URL is a lookup key, not a filesystem path.
+`/api/image/{uuid}` only opens paths that are already stored in the database, or the cached thumbnail for that same UUID. The UUID in the URL is a lookup key, not a filesystem path. When the recorded file is gone, the cached thumbnail is served only if that UUID is in the index.
 
 ## Tests
 
@@ -168,7 +188,10 @@ What the suite covers:
 - A deleted photo loses its row and thumbnail, including when an `--album` run must not delete it.
 - A preview is upgraded to the original once that file is on disk.
 - A `MODEL_ID` change re-embeds.
-- The lock makes an overlapping run exit with "Another index run is in progress".
+- The lock makes an overlapping CLI run exit with "Another index run is in progress".
+- `POST /api/index` starts a background run. `GET /api/index/status` reports running, succeeded (with a summary), and failed (including "Can't reach Ollama"). A second request while that job or the file lock is held returns 409.
+- A photo with only a thumbnail or derivative on disk is embedded with `is_derivative = 1` and upgraded when the full file appears.
+- `/api/image` serves the cached thumbnail when the recorded source file is missing, and 404s when the UUID is unknown or neither file exists.
 - A crash after the first batch keeps those rows, and the next run embeds only the rest.
 - Ollama being unreachable raises "Can't reach Ollama" and writes no photo rows, thumbnails, or version bump.
 - Text queries get the task prefix and images do not.
@@ -187,11 +210,12 @@ These need a real Mac, a Photos library, and Ollama. The Linux suite cannot see 
 - Index one album, search for something you know is in it, and confirm it shows up near the top.
 - Edit a photo in Photos (a heavy crop works well), run the indexer, and confirm the log says 1 to embed and the thumbnail updates.
 - Delete a test photo, run the indexer, and confirm the row count drops by 1.
-- Run `index.py` twice at once. The second one should print the "in progress" message and exit.
+- Click Index now, wait for the finished message, and search for a photo you know was added.
+- Run `index.py` twice at once, or start it while a server job is running. The second one should refuse to overlap.
 - Kill the indexer halfway through a big run, start it again, and confirm it picks up where it left off.
 - Search while the indexer is running. Search should keep working, then reflect the new photos on the first query after the run ends.
 - Open a HEIC photo in the viewer to confirm the server converts it.
-- Check the log after the first launchd run for Full Disk Access errors.
+- If the server is started by launchd, trigger Index now and confirm the library opens. A Full Disk Access failure shows up as the job's error, not as an empty search.
 - Quit Ollama and run the indexer. It should exit with the "Can't reach Ollama" message and write nothing.
 - Search for something photographed in a screenshot or sign ("parking sign", "wifi password"). EmbeddingGemma 2 can sometimes match text inside images, but nobody has published a solid evaluation of that, so this tells you whether you need the OCR step below.
 

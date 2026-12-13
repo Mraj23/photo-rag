@@ -30,7 +30,15 @@ def _insert(uuid, vec, *, path="/tmp/does-not-matter", date="2024-06-01T15:30:00
 def test_empty_index_returns_no_results(client):
     import server
 
-    assert client.get("/api/stats").json() == {"total": 0}
+    stats = client.get("/api/stats").json()
+    assert stats["total"] == 0
+    assert stats["index"]["state"] == "idle"
+    status = client.get("/api/index/status").json()
+    assert status["state"] == "idle"
+    assert status["started_at"] is None
+    assert status["finished_at"] is None
+    assert status["summary"] is None
+    assert status["error"] is None
     response = client.get("/api/search", params={"q": "kids at the beach"})
     assert response.status_code == 200
     assert response.json() == {"total": 0, "results": []}
@@ -60,7 +68,7 @@ def test_search_ranks_by_cosine_and_stats(client, monkeypatch):
 
     monkeypatch.setattr(server, "get_embedder", lambda: Stub())
     stats = client.get("/api/stats")
-    assert stats.json() == {"total": 3}
+    assert stats.json()["total"] == 3
 
     response = client.get("/api/search", params={"q": "beach", "k": 60})
     assert response.status_code == 200
@@ -221,3 +229,198 @@ def test_static_and_thumbs_mounts(client):
 
     missing = client.get("/thumbs/missing.jpg")
     assert missing.status_code == 404
+    assert 'id="indexBtn"' in page.text
+    assert "Index now" in page.text
+    assert "/api/index" in page.text
+
+
+def _wait_index(client, timeout=10):
+    import time
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        last = client.get("/api/index/status").json()
+        if last["state"] not in ("idle", "running"):
+            return last
+        time.sleep(0.02)
+    raise AssertionError(f"index job did not finish: {last}")
+
+
+def test_post_index_embeds_and_records_summary(client, ollama, library, tmp_path):
+    from tests.conftest import FakePhoto
+
+    fav = write_jpeg(tmp_path / "fav.jpg", color=(1, 2, 3))
+    other = write_jpeg(tmp_path / "other.jpg", color=(4, 5, 6))
+    library.photos_list.extend([
+        FakePhoto("fav", fav, albums=["Favorites"]),
+        FakePhoto("other", other),
+    ])
+
+    started = client.post("/api/index", json={"album": "Favorites"})
+    assert started.status_code == 202
+    assert started.json()["state"] in ("running", "succeeded")
+    done = _wait_index(client)
+    assert done["state"] == "succeeded"
+    assert done["album"] == "Favorites"
+    assert done["started_at"] and done["finished_at"]
+    assert done["error"] is None
+    assert "1 embedded" in done["summary"]
+    assert "0 failed" in done["summary"]
+    assert client.get("/api/stats").json()["total"] == 1
+    assert client.get("/api/stats").json()["index"]["state"] == "succeeded"
+
+    # The same album as a query parameter, with nothing new to embed.
+    again = client.post("/api/index", params={"album": "Favorites"})
+    assert again.status_code == 202
+    done = _wait_index(client)
+    assert done["album"] == "Favorites"
+    assert "0 embedded" in done["summary"]
+    assert client.get("/api/stats").json()["total"] == 1
+
+    full = client.post("/api/index")
+    assert full.status_code == 202
+    done = _wait_index(client)
+    assert done["state"] == "succeeded"
+    assert done["album"] is None
+    assert "1 embedded" in done["summary"]
+    assert client.get("/api/stats").json()["total"] == 2
+
+
+def test_post_index_reports_errors(client, library, tmp_path, monkeypatch):
+    import requests
+    from tests.conftest import FakePhoto
+
+    library.photos_list.append(FakePhoto("x", write_jpeg(tmp_path / "x.jpg")))
+
+    def down(self, url, json=None, timeout=None, **kwargs):
+        raise requests.ConnectionError("refused")
+
+    monkeypatch.setattr(requests.Session, "post", down)
+    response = client.post("/api/index")
+    assert response.status_code == 202
+    done = _wait_index(client)
+    assert done["state"] == "failed"
+    assert "Can't reach Ollama" in done["error"]
+    assert done["finished_at"]
+    assert done["summary"] is None
+    assert client.get("/api/stats").json()["total"] == 0
+
+
+def test_post_index_rejects_overlapping_runs(client, monkeypatch):
+    import threading
+    import index
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def block(argv=None):
+        started.set()
+        assert release.wait(5)
+        return {
+            "busy": False,
+            "seen": 2,
+            "embedded": 2,
+            "failed": 0,
+            "removed": 0,
+            "unavailable": 0,
+        }
+
+    monkeypatch.setattr(index, "main", block)
+    try:
+        first = client.post("/api/index", json={"album": "Favorites"})
+        assert first.status_code == 202
+        body = first.json()
+        assert body["state"] == "running"
+        assert body["album"] == "Favorites"
+        assert body["started_at"]
+        assert body["finished_at"] is None
+        assert started.wait(5)
+
+        second = client.post("/api/index")
+        assert second.status_code == 409
+        assert second.json()["detail"] == "An index job is already running"
+        status = client.get("/api/index/status").json()
+        assert status["state"] == "running"
+        assert status["finished_at"] is None
+        assert client.get("/api/stats").json()["index"]["state"] == "running"
+    finally:
+        release.set()
+
+    done = _wait_index(client)
+    assert done["state"] == "succeeded"
+    assert done["finished_at"]
+    assert done["error"] is None
+    assert "2 embedded" in done["summary"]
+
+
+def test_post_index_rejects_lock_held_by_cli(client, tmp_path):
+    import subprocess
+    import sys
+    import time
+
+    db.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    ready = tmp_path / "ready"
+    script = (
+        "import fcntl, sys, time\n"
+        "f = open(sys.argv[1], 'a+')\n"
+        "fcntl.flock(f, fcntl.LOCK_EX)\n"
+        "open(sys.argv[2], 'w').close()\n"
+        "time.sleep(30)\n"
+    )
+    proc = subprocess.Popen([sys.executable, "-c", script, str(db.LOCK_FILE), str(ready)])
+    try:
+        for _ in range(50):
+            if ready.exists():
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError("lock holder did not start")
+        response = client.post("/api/index")
+        assert response.status_code == 409
+        assert response.json()["detail"] == "An index job is already running"
+        status = client.get("/api/index/status").json()
+        assert status["state"] == "idle"
+        assert status["error"] is None
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+def test_post_index_rejects_a_bad_body(client):
+    assert client.post(
+        "/api/index",
+        content=b"null",
+        headers={"content-type": "application/json"},
+    ).status_code == 422
+    assert client.post("/api/index", json={"album": 3}).status_code == 422
+    assert client.post("/api/index", content=b"not-json").status_code == 422
+    assert client.get("/api/index/status").json()["state"] == "idle"
+
+
+def test_image_falls_back_to_cached_thumbnail(client, ollama, library, tmp_path):
+    import index
+    from tests.conftest import FakePhoto
+
+    source = tmp_path / "evicted.jpg"  # full photo is not on disk
+    preview = write_jpeg(tmp_path / "preview.jpg", size=(80, 40), color=(20, 30, 40))
+    photo = FakePhoto("cloud", source, path_derivatives=[])
+    photo.path_thumbnail = str(preview)
+    library.photos_list.append(photo)
+    index.main([])
+
+    preview.unlink()
+    response = client.get("/api/image/cloud")
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "image/jpeg"
+    assert response.content == (db.THUMB_DIR / "cloud.jpg").read_bytes()
+
+    # A thumb file for a UUID that was never indexed is not a photo.
+    stray = db.THUMB_DIR / "stray.jpg"
+    Image.new("RGB", (4, 4), (1, 1, 1)).save(stray, "JPEG")
+    unknown = client.get("/api/image/stray")
+    assert unknown.status_code == 404
+    assert unknown.json()["detail"] == "Photo file not found on disk"
+
+    (db.THUMB_DIR / "cloud.jpg").unlink()
+    gone = client.get("/api/image/cloud")
+    assert gone.status_code == 404

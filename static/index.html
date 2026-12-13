@@ -49,7 +49,25 @@
   }
   .search::placeholder { color: var(--muted); opacity: 0.7; }
   .search:focus { outline: none; border-bottom-color: var(--accent); }
-  .status { margin: 10px 0 0; color: var(--muted); font-size: 14px; min-height: 21px; }
+  .bar {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 12px 16px; max-width: 900px; margin-top: 10px;
+  }
+  .status { margin: 0; color: var(--muted); font-size: 14px; min-height: 21px; flex: 1; }
+  .index-status { margin: 8px 0 0; color: var(--muted); font-size: 14px; max-width: 900px; }
+  .index-btn {
+    flex: none;
+    font: 14px/1.2 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+    color: var(--accent);
+    background: transparent;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 6px 14px;
+    cursor: pointer;
+  }
+  .index-btn:hover:not(:disabled) { border-color: var(--accent); }
+  .index-btn:disabled { opacity: 0.6; cursor: default; }
+  .index-btn:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
   main { padding: 8px 24px 48px; }
   .grid { columns: 4 240px; column-gap: 10px; }
   .tile {
@@ -81,7 +99,11 @@
 <header>
   <label for="q" class="visually-hidden" style="position:absolute;left:-9999px">Search your photos</label>
   <input id="q" class="search" type="search" placeholder="Describe a photo" autocomplete="off" autofocus>
-  <p class="status" id="status" aria-live="polite"></p>
+  <div class="bar">
+    <p class="status" id="status" aria-live="polite"></p>
+    <button type="button" class="index-btn" id="indexBtn">Index now</button>
+  </div>
+  <p class="index-status" id="indexStatus" aria-live="polite"></p>
 </header>
 <main>
   <div class="grid" id="grid"></div>
@@ -102,19 +124,121 @@
   const viewer = document.getElementById("viewer");
   const viewerImg = document.getElementById("viewerImg");
   const viewerMeta = document.getElementById("viewerMeta");
-  let timer = null, seq = 0;
+  const indexBtn = document.getElementById("indexBtn");
+  const indexStatusEl = document.getElementById("indexStatus");
+  let timer = null, seq = 0, photoTotal = 0, indexing = false;
+  let pollTimer = null, watchGen = 0;
 
   const fmtDate = iso => iso
     ? new Date(iso).toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" })
     : "Unknown date";
 
+  function updateIndexButton() {
+    indexBtn.disabled = indexing;
+    indexBtn.textContent = indexing ? "Indexing…" : (photoTotal > 0 ? "Re-index" : "Index now");
+  }
+
   async function showStats() {
     const r = await fetch("/api/stats").then(r => r.json());
+    photoTotal = r.total;
+    const noun = r.total === 1 ? "photo" : "photos";
     statusEl.textContent = r.total
-      ? `${r.total.toLocaleString()} photos indexed`
-      : "No photos indexed yet. Run python index.py, then reload this page.";
+      ? `${r.total.toLocaleString()} ${noun} indexed`
+      : "No photos indexed yet. Use Index now, or run python index.py.";
     empty.hidden = r.total === 0;
+    updateIndexButton();
   }
+
+  async function watchIndex(opts) {
+    const mine = ++watchGen;
+    clearTimeout(pollTimer);
+    let status;
+    try {
+      const response = await fetch("/api/index/status");
+      if (mine !== watchGen) return;
+      if (!response.ok) throw new Error(`Server returned ${response.status}`);
+      status = await response.json();
+    } catch (e) {
+      if (mine !== watchGen) return;
+      indexing = false;
+      updateIndexButton();
+      indexStatusEl.textContent = `Couldn't read index status: ${e.message}`;
+      return;
+    }
+    if (mine !== watchGen) return;
+    if (status.state === "running") {
+      indexing = true;
+      updateIndexButton();
+      indexStatusEl.textContent = "Indexing…";
+      pollTimer = setTimeout(watchIndex, 1000);
+      return;
+    }
+    // A 409 from a CLI run leaves the server idle or on its previous result.
+    // Keep the message the click handler just showed.
+    if (opts && opts.preserve) {
+      indexing = false;
+      updateIndexButton();
+      return;
+    }
+    const wasRunning = indexing;
+    indexing = false;
+    updateIndexButton();
+    if (status.state === "succeeded") {
+      indexStatusEl.textContent = status.summary
+        ? `Indexing finished. ${status.summary}`
+        : "Indexing finished.";
+    } else if (status.state === "failed") {
+      indexStatusEl.textContent = `Indexing failed: ${status.error || "unknown error"}`;
+    } else if (wasRunning) {
+      indexStatusEl.textContent = "";
+    }
+    // index.version changed when the run wrote anything, so the next stats or
+    // search request reloads the in-memory index.
+    if (wasRunning) {
+      if (q.value.trim()) await run(q.value);
+      else await showStats();
+    }
+  }
+
+  indexBtn.addEventListener("click", async () => {
+    if (indexing) return;
+    indexing = true;
+    updateIndexButton();
+    indexStatusEl.textContent = "Starting indexing…";
+    try {
+      let response;
+      try {
+        response = await fetch("/api/index", { method: "POST" });
+      } catch (err) {
+        throw new Error(`${err.message}. Check that server.py is running.`);
+      }
+      if (response.status === 409) {
+        let detail = "An index job is already running.";
+        try {
+          const body = await response.json();
+          if (body && body.detail) detail = body.detail;
+        } catch (err) { /* keep the default */ }
+        indexing = false;
+        updateIndexButton();
+        indexStatusEl.textContent = detail;
+        await watchIndex({ preserve: true });
+        return;
+      }
+      if (!response.ok) {
+        let detail = `Server returned ${response.status}.`;
+        try {
+          const body = await response.json();
+          if (body && body.detail) detail = body.detail;
+        } catch (err) { /* keep the status line */ }
+        throw new Error(detail);
+      }
+      await watchIndex();
+    } catch (e) {
+      indexing = false;
+      updateIndexButton();
+      indexStatusEl.textContent = `Indexing failed: ${e.message}`;
+    }
+  });
 
   async function run(text) {
     const mine = ++seq;
@@ -189,6 +313,7 @@
   q.addEventListener("keydown", e => { if (e.key === "Enter") { clearTimeout(timer); run(q.value); } });
   document.querySelectorAll(".hint").forEach(h => h.addEventListener("click", () => { q.value = h.textContent; run(q.value); }));
   showStats();
+  watchIndex();
 </script>
 </body>
 </html>
