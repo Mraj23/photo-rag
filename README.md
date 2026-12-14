@@ -72,13 +72,48 @@ Images sent to the vision model are JPEGs with the long side at 896px, which is 
 
 The order is weighted reciprocal rank fusion of two lists. The main list is cosine similarity between the query and each caption document. The second list is an SQLite FTS5 search over the same document (porter tokenizer), which catches exact names, places, album titles, and words written in the photo. The keyword list is weighted at 0.35 against 1.0 for the caption list, with the usual fusion constant of 60. An exact word can move a photo up by a couple of dozen places, and a top keyword hit that the embedding ranked poorly can still reach the first page. A clearly better description stays ahead of a loose keyword match.
 
-Search hides captures whose category is screenshot, receipt, document, whiteboard, or meme. Photos that have not been classified yet stay in the results. `show_captures=true` puts the hidden ones back. `min_aesthetic` (1–10) is applied as well, and a photo with no aesthetic score does not pass that bar.
-
 Image vectors are not mixed in. Direct image embeddings from this model were the weak results this pipeline replaces, and text-to-image cosine sits on a lower scale than caption cosine, so a blend would need a calibration set we do not have. The vision model already looks at the picture when it writes the caption.
 
-The number in the viewer is the caption cosine (`similarity`). Result order also reflects keyword matches, so a row can sit above one with a higher cosine when it shares exact words. `score` in the JSON is the fused rank value used for ordering.
+The number in the viewer is the caption cosine (`similarity`). Result order also reflects keyword matches and any feature boosts, so a row can sit above one with a higher cosine. `score` in the JSON is the value used for ordering: the fusion score, then the boost below.
 
-`GET /api/search` accepts `min_aesthetic` from 1 to 10. Photos that have not been scored, or that score below the minimum, are left out before the ranking. `total` is then the number of photos that cleared the bar.
+### Filters
+
+Hard filters run before the fusion. A photo that is missing the feature a filter asks about is excluded, and the response's `excluded` count is how many photos that removed. `total` is the number that remain.
+
+| Param | Meaning |
+|---|---|
+| `min_aesthetic`, `min_technical`, `min_keeper` | Minimum score, 1–10 |
+| `scene` | Scene category. Repeat the param to allow more than one |
+| `people` | People count: `none`, `solo`, `couple`, `group`. Repeatable |
+| `pose` | `candid`, `posed`, `mixed`, `none`. Repeatable |
+| `energy` | `calm`, `lively`, `intense`. Repeatable |
+| `capture` | Capture category. Repeatable. This is the screenshot toggle, generalized |
+| `capture=any` | Do not hide screenshots and documents |
+| `wallpaper=true` | Only wallpaper-worthy photos |
+
+With no `capture` param, known screenshots, receipts, documents, whiteboards, and memes are hidden, and a photo that has not been classified yet stays searchable. Choosing categories (`capture=none`, or `capture=none&capture=screenshot`) is a hard filter: a photo with no capture label is excluded and counted.
+
+The same params apply to `GET /api/features/{name}`, so a feature tab can narrow with the same controls. Boosts are search-only.
+
+The page writes these onto the query string, so a search can be reloaded or shared. Active filters are chips; removing a chip clears that param.
+
+### Boosts
+
+After fusion, three optional weights rescale the score. Each is `0` to `1` (`boost_aesthetic`, `boost_technical` for "prefer sharp", `boost_keeper`). `0` is omitted and changes nothing.
+
+A numeric score is normalized across that feature's 1–10 scale:
+
+```
+norm = (score - 1) / 9
+```
+
+The blended score is:
+
+```
+final = fused * (1 + boost_aesthetic * norm(aesthetic) + boost_technical * norm(technical) + boost_keeper * norm(keeper))
+```
+
+`fused` is the reciprocal-rank score from the caption and keyword lists. A missing feature adds nothing to the sum and does not remove the photo. A strong boost (`1`) at a 10 can double a photo's fusion score; a 1 on the same feature adds nothing extra because its norm is 0. The results are sorted by `final`.
 
 ## One vision call
 

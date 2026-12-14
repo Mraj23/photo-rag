@@ -294,18 +294,102 @@ def _feature_sort_key(item, feature):
     return (-primary, item["uuid"])
 
 
+def _tokens(values: list[str] | None, allowed: set[str], label: str) -> set[str]:
+    found = set()
+    for value in values or []:
+        for part in str(value).split(","):
+            token = part.strip().lower()
+            if not token:
+                continue
+            if token not in allowed:
+                raise HTTPException(422, f"{label} must be one of {', '.join(sorted(allowed))}")
+            found.add(token)
+    return found
+
+
+def _filters_from(
+    min_aesthetic, min_technical, min_keeper,
+    scene, people, pose, energy, capture, wallpaper,
+) -> ranking.Filters:
+    mins = {}
+    for name, value in (
+        ("aesthetic", min_aesthetic),
+        ("technical", min_technical),
+        ("keeper", min_keeper),
+    ):
+        if value is not None:
+            mins[name] = float(value)
+    scenes = _tokens(scene, set(features_mod.SCENE.categories), "scene")
+    counts = _tokens(people, set(features_mod.PEOPLE.categories), "people")
+    poses = _tokens(pose, {"candid", "posed", "mixed", "none"}, "pose")
+    energies = _tokens(energy, {"calm", "lively", "intense"}, "energy")
+    capture_allowed = set(features_mod.CAPTURE.categories) | {"any"}
+    chosen = _tokens(capture, capture_allowed, "capture")
+    captures = None
+    capture_default = True
+    if "any" in chosen:
+        capture_default = False
+    elif chosen:
+        captures = frozenset(chosen)
+        capture_default = False
+    return ranking.Filters(
+        min_scores=mins,
+        scenes=frozenset(scenes),
+        people=frozenset(counts),
+        poses=frozenset(poses),
+        energies=frozenset(energies),
+        captures=None if captures is None else frozenset(captures),
+        capture_default=capture_default,
+        wallpaper=bool(wallpaper),
+    )
+
+
+def _boosts_from(boost_aesthetic, boost_technical, boost_keeper) -> dict:
+    boosts = {}
+    for name, value in (
+        ("aesthetic", boost_aesthetic),
+        ("technical", boost_technical),
+        ("keeper", boost_keeper),
+    ):
+        if value is None:
+            continue
+        if value < 0 or value > 1:
+            raise HTTPException(422, f"boost_{name} must be from 0 to 1")
+        if value > 0:
+            boosts[name] = float(value)
+    return boosts
+
+
 @app.get("/api/features/{name}")
 def feature_browse(
     name: str,
     k: int = Query(60, le=500),
     category: str | None = Query(default=None),
+    min_aesthetic: float | None = Query(default=None, ge=1, le=10),
+    min_technical: float | None = Query(default=None, ge=1, le=10),
+    min_keeper: float | None = Query(default=None, ge=1, le=10),
+    scene: list[str] = Query(default=[]),
+    people: list[str] = Query(default=[]),
+    pose: list[str] = Query(default=[]),
+    energy: list[str] = Query(default=[]),
+    capture: list[str] = Query(default=[]),
+    wallpaper: bool = Query(default=False),
 ):
     feature = features_mod.by_name(name)
     if feature is None:
         raise HTTPException(404, "Unknown feature")
     index = get_index()
     index.refresh_if_changed()
-    ranked = [item for item in index.meta if _has_feature(item, name)]
+    filters = _filters_from(
+        min_aesthetic, min_technical, min_keeper,
+        scene, people, pose, energy, capture, wallpaper,
+    )
+    # The capture tab exists to list screenshots and documents. The search
+    # default that hides those must not empty this tab.
+    if feature.name == "capture" and not capture:
+        filters.capture_default = False
+    kept, excluded = ranking.apply_filters(index.meta, filters)
+    ranked = [item for item in kept if _has_feature(item, name)]
     if feature.flagged_only:
         ranked = [
             item for item in ranked
@@ -343,6 +427,7 @@ def feature_browse(
         "categories": list(feature.categories),
         "total": len(index.meta),
         "scored": len(ranked),
+        "excluded": excluded,
         "results": results,
     }
 
@@ -352,29 +437,35 @@ def search(
     q: str = Query(..., min_length=1, max_length=200),
     k: int = Query(60, le=500),
     min_aesthetic: float | None = Query(default=None, ge=1, le=10),
-    show_captures: bool = Query(default=False),
+    min_technical: float | None = Query(default=None, ge=1, le=10),
+    min_keeper: float | None = Query(default=None, ge=1, le=10),
+    scene: list[str] = Query(default=[]),
+    people: list[str] = Query(default=[]),
+    pose: list[str] = Query(default=[]),
+    energy: list[str] = Query(default=[]),
+    capture: list[str] = Query(default=[]),
+    wallpaper: bool = Query(default=False),
+    boost_aesthetic: float | None = Query(default=None),
+    boost_technical: float | None = Query(default=None),
+    boost_keeper: float | None = Query(default=None),
 ):
     index = get_index()
     index.refresh_if_changed()
-    meta = index.meta
-    matrix = index.matrix
-    if not show_captures:
-        keep = [
-            i for i, item in enumerate(meta)
-            if not features_mod.is_hidden_capture(item.get("features") or {})
-        ]
-        meta = [meta[i] for i in keep]
-        matrix = matrix[keep] if keep else matrix[:0]
-    if min_aesthetic is not None:
-        keep = [
-            i for i, item in enumerate(meta)
-            if (_feature_score(item, "aesthetic") or 0) >= min_aesthetic
-        ]
-        meta = [meta[i] for i in keep]
-        matrix = matrix[keep] if keep else matrix[:0]
+    filters = _filters_from(
+        min_aesthetic, min_technical, min_keeper,
+        scene, people, pose, energy, capture, wallpaper,
+    )
+    meta, excluded = ranking.apply_filters(index.meta, filters)
+    # The matrix follows the unfiltered index. Rebuild it from the kept rows
+    # so a hard filter cannot rank a photo that was removed.
+    by_uuid = {item["uuid"]: i for i, item in enumerate(index.meta)}
+    if meta:
+        matrix = index.matrix[[by_uuid[item["uuid"]] for item in meta]]
+    else:
+        matrix = index.matrix[:0]
     n = len(meta)
     if n == 0:
-        return {"total": 0, "results": []}
+        return {"total": 0, "excluded": excluded, "results": []}
     try:
         query = get_embedder().text(q)
     except RuntimeError as exc:
@@ -384,9 +475,13 @@ def search(
     # Keyword lookup hits SQLite and does not touch the in-memory matrix, so a
     # caption run can commit rows without blocking this request.
     keywords = ranking.keyword_uuids(q)
+    fused = ranking.fuse(scores, meta, keywords, n)
+    boosts = _boosts_from(boost_aesthetic, boost_technical, boost_keeper)
+    ranked = ranking.apply_boosts(fused, boosts)[:k]
     return {
         "total": n,
-        "results": ranking.fuse(scores, meta, keywords, min(k, n)),
+        "excluded": excluded,
+        "results": ranked,
     }
 
 

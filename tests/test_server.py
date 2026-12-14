@@ -62,7 +62,7 @@ def test_empty_index_returns_no_results(client):
     assert status["progress"] is None
     response = client.get("/api/search", params={"q": "kids at the beach"})
     assert response.status_code == 200
-    assert response.json() == {"total": 0, "results": []}
+    assert response.json() == {"total": 0, "excluded": 0, "results": []}
     assert server._embedder is None
 
 
@@ -304,10 +304,10 @@ def test_static_and_thumbs_mounts(client):
     assert 'id="viewerCaption"' in page.text
     assert "p.description" in page.text
     assert 'id="tabs"' in page.text
-    assert 'id="minAesthetic"' in page.text
     assert "min_aesthetic" in page.text
-    assert "show_captures" in page.text
-    assert 'id="showCaptures"' in page.text
+    assert "boost_aesthetic" in page.text
+    assert 'id="wallpaperOnly"' in page.text
+    assert "Prefer sharp" in page.text
     assert 'id="chips"' in page.text
     assert "/api/features" in page.text
 
@@ -570,6 +570,7 @@ def test_min_aesthetic_filters_before_ranking(client, monkeypatch):
 
     filtered = client.get("/api/search", params={"q": "street", "min_aesthetic": 8}).json()
     assert filtered["total"] == 1
+    assert filtered["excluded"] == 1
     assert [hit["uuid"] for hit in filtered["results"]] == ["print"]
 
     none = client.get("/api/search", params={"q": "street", "min_aesthetic": 10})
@@ -606,8 +607,11 @@ def test_search_hides_screenshots_unless_asked(client, monkeypatch):
     monkeypatch.setattr(server, "get_embedder", lambda: Stub())
     hidden = client.get("/api/search", params={"q": "screen"}).json()
     assert [hit["uuid"] for hit in hidden["results"]] == ["photo"]
-    shown = client.get("/api/search", params={"q": "screen", "show_captures": True}).json()
+    shown = client.get("/api/search", params={"q": "screen", "capture": "any"}).json()
     assert {hit["uuid"] for hit in shown["results"]} == {"photo", "shot"}
+    only = client.get("/api/search", params={"q": "screen", "capture": "none"}).json()
+    assert [hit["uuid"] for hit in only["results"]] == ["photo"]
+    assert only["excluded"] == 1
 
 
 def test_technical_tab_is_lowest_first_and_scene_chips_filter(client):

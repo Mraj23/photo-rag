@@ -1,9 +1,11 @@
 import re
 import sqlite3
+from dataclasses import dataclass, field
 
 import numpy as np
 
 import db
+import features as features_mod
 
 # Reciprocal rank fusion. k=60 is the usual constant: it keeps rank 1 from
 # swamping the rest of the list. The keyword list is weighted below the
@@ -111,3 +113,141 @@ def fuse(scores: np.ndarray, meta: list[dict], keyword_ids: list[str], limit: in
             "similarity": round(similarity[uuid], 4),
         })
     return hits
+
+
+@dataclass
+class Filters:
+    """Hard filters. A set that is empty is not a filter.
+
+    `capture_default` is the legacy hide: known screenshots and documents drop
+    out, and a photo with no capture label stays. An explicit `captures` set
+    is stricter and also drops photos that have no capture label.
+    """
+
+    min_scores: dict = field(default_factory=dict)
+    scenes: frozenset = frozenset()
+    people: frozenset = frozenset()
+    poses: frozenset = frozenset()
+    energies: frozenset = frozenset()
+    captures: frozenset | None = None
+    capture_default: bool = True
+    wallpaper: bool = False
+
+    def active(self) -> bool:
+        return bool(
+            self.min_scores or self.scenes or self.people or self.poses
+            or self.energies or self.captures is not None or self.wallpaper
+            or self.capture_default
+        )
+
+
+def _feature(item, name):
+    return (item.get("features") or {}).get(name) or {}
+
+
+def _numeric_score(item, name):
+    score = _feature(item, name).get("score")
+    if score is None:
+        return None
+    return float(score)
+
+
+def _category(item, name):
+    value = _feature(item, name).get("category")
+    if isinstance(value, str) and value:
+        return value.strip().lower()
+    return None
+
+
+def _people_value(item, key):
+    feature = _feature(item, "people")
+    detail = feature.get("detail") or {}
+    if not isinstance(detail, dict):
+        detail = {}
+    if key == "count":
+        value = detail.get("count") or feature.get("category")
+    else:
+        value = detail.get(key)
+    if isinstance(value, str) and value:
+        return value.strip().lower()
+    return None
+
+
+def _capture_category(item):
+    return _category(item, "capture")
+
+
+def passes_filters(item, filters: Filters) -> bool:
+    for name, minimum in filters.min_scores.items():
+        score = _numeric_score(item, name)
+        if score is None or score < minimum:
+            return False
+    if filters.scenes:
+        if _category(item, "scene") not in filters.scenes:
+            return False
+    if filters.people and _people_value(item, "count") not in filters.people:
+        return False
+    if filters.poses and _people_value(item, "pose") not in filters.poses:
+        return False
+    if filters.energies and _people_value(item, "energy") not in filters.energies:
+        return False
+    if filters.captures is not None:
+        if _capture_category(item) not in filters.captures:
+            return False
+    elif filters.capture_default and _capture_category(item) in features_mod.CAPTURE_HIDDEN:
+        return False
+    if filters.wallpaper and _feature(item, "wallpaper").get("flag") is not True:
+        return False
+    return True
+
+
+def apply_filters(items, filters: Filters):
+    """Return (kept, excluded_count). Hard filters drop photos with no value."""
+    kept = [item for item in items if passes_filters(item, filters)]
+    return kept, len(items) - len(kept)
+
+
+def normalized_score(score, feature) -> float:
+    span = feature.score_max - feature.score_min
+    if span <= 0:
+        return 0.0
+    value = (float(score) - feature.score_min) / span
+    return min(1.0, max(0.0, value))
+
+
+def blend_score(fused: float, item, boosts: dict) -> float:
+    """Scale a fusion score by normalized feature scores.
+
+    final = fused * (1 + sum of boost * normalized score)
+
+    A boost of 0 adds nothing. A missing score adds nothing and does not
+    remove the photo. `boost` is 0 to 1, where 1 is a strong preference.
+    """
+    extra = 0.0
+    for name, weight in (boosts or {}).items():
+        if weight is None or weight <= 0:
+            continue
+        feature = features_mod.by_name(name)
+        if feature is None or feature.score_type != "number":
+            continue
+        score = _numeric_score(item, name)
+        if score is None:
+            continue
+        extra += float(weight) * normalized_score(score, feature)
+    if extra == 0.0:
+        return fused
+    return fused * (1.0 + extra)
+
+
+def apply_boosts(hits: list[dict], boosts: dict) -> list[dict]:
+    """Re-rank fused hits. Order is unchanged when every boost is 0."""
+    if not hits:
+        return []
+    if not boosts or all((weight or 0) <= 0 for weight in boosts.values()):
+        return hits
+    ranked = []
+    for hit in hits:
+        blended = blend_score(hit["score"], hit, boosts)
+        ranked.append({**hit, "score": round(blended, 4)})
+    ranked.sort(key=lambda hit: (-hit["score"], -hit.get("similarity", 0.0), hit["uuid"]))
+    return ranked
