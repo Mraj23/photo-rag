@@ -11,7 +11,9 @@ from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
 
 import db
+import features as features_mod
 import index as index_mod
+import search as ranking
 from embedder import DIM, Embedder, load_image
 
 app = FastAPI()
@@ -39,17 +41,51 @@ class VectorIndex:
     def load(self):
         conn = db.connect()
         rows = conn.execute(
-            "SELECT uuid, date_taken, labels, path, embedding FROM photos"
+            "SELECT uuid, date_taken, labels, path, embedding, description, place, persons "
+            "FROM photos"
+        ).fetchall()
+        feature_rows = conn.execute(
+            "SELECT uuid, name, score, reason, detail, category, flag FROM photo_features"
         ).fetchall()
         conn.close()
-        self.meta = [
-            {"uuid": u, "date": d, "labels": json.loads(l or "[]")}
-            for u, d, l, _, _ in rows
-        ]
-        self.paths = {u: p for u, _, _, p, _ in rows}
+        by_photo = {}
+        for uuid, name, score, reason, detail, category, flag in feature_rows:
+            try:
+                payload = json.loads(detail) if detail else {}
+            except (TypeError, json.JSONDecodeError):
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            by_photo.setdefault(uuid, {})[name] = {
+                "score": score,
+                "reason": reason or "",
+                "category": category,
+                "flag": None if flag is None else bool(flag),
+                "detail": payload,
+            }
+        self.meta = []
+        self.paths = {}
+        vectors = []
+        for uuid, taken, labels, path, embedding, description, place, persons in rows:
+            try:
+                people = json.loads(persons or "[]")
+            except (TypeError, json.JSONDecodeError):
+                people = []
+            if not isinstance(people, list):
+                people = []
+            self.meta.append({
+                "uuid": uuid,
+                "date": taken,
+                "labels": json.loads(labels or "[]"),
+                "description": description,
+                "place": place,
+                "persons": [name for name in people if isinstance(name, str)],
+                "features": by_photo.get(uuid, {}),
+            })
+            self.paths[uuid] = path
+            vectors.append(np.frombuffer(embedding, dtype=np.float32))
         self.matrix = (
-            np.vstack([np.frombuffer(e, dtype=np.float32) for *_, e in rows])
-            if rows else np.zeros((0, DIM), dtype=np.float32)
+            np.vstack(vectors) if vectors else np.zeros((0, DIM), dtype=np.float32)
         )
         self.version = self._current_version()
 
@@ -87,7 +123,8 @@ def format_index_summary(result):
     missing = result["unavailable"]
     missing_text = "1 with no local file" if missing == 1 else f"{missing} with no local file"
     return (
-        f"{scope} in scope, {result['embedded']} embedded, "
+        f"{scope} in scope, {result['captioned']} captioned, "
+        f"{result['reembedded']} re-embedded, {result['scored']} scored, "
         f"{result['failed']} failed, {result['removed']} removed, {missing_text}"
     )
 
@@ -109,6 +146,7 @@ class IndexJob:
         self._album = None
         self._summary = None
         self._error = None
+        self._progress = None
         self._thread = None
 
     def snapshot(self):
@@ -120,6 +158,7 @@ class IndexJob:
                 "album": self._album,
                 "summary": self._summary,
                 "error": self._error,
+                "progress": self._progress,
             }
 
     def start(self, album):
@@ -135,6 +174,7 @@ class IndexJob:
             self._album = album
             self._summary = None
             self._error = None
+            self._progress = None
             thread = threading.Thread(
                 target=self._execute, args=(album,), name="photosearch-index", daemon=True
             )
@@ -144,8 +184,18 @@ class IndexJob:
 
     def _execute(self, album):
         argv = ["--album", album] if album else []
+
+        def on_progress(done, total, uuid, seconds):
+            with self._lock:
+                self._progress = {
+                    "done": done,
+                    "total": total,
+                    "uuid": uuid,
+                    "seconds": round(float(seconds), 2),
+                }
+
         try:
-            result = index_mod.main(argv)
+            result = index_mod.main(argv, on_progress=on_progress)
         except Exception as exc:
             traceback.print_exc()
             self._finish("failed", error=str(exc))
@@ -161,6 +211,7 @@ class IndexJob:
             self._finished_at = _now()
             self._summary = summary
             self._error = error
+            self._progress = None
 
     def join(self, timeout=None):
         with self._lock:
@@ -213,11 +264,115 @@ def index_status():
     return index_job.snapshot()
 
 
-@app.get("/api/search")
-def search(q: str = Query(..., min_length=1, max_length=200), k: int = Query(60, le=500)):
+def _feature_score(item, name):
+    got = (item.get("features") or {}).get(name)
+    if not got or got.get("score") is None:
+        return None
+    return got["score"]
+
+
+@app.get("/api/features")
+def feature_list():
+    return {"features": [feature.as_public() for feature in features_mod.FEATURES]}
+
+
+def _has_feature(item, name):
+    return name in (item.get("features") or {})
+
+
+def _feature_sort_key(item, feature):
+    got = item["features"][feature.name]
+    if feature.sort_by:
+        primary = _feature_score(item, feature.sort_by)
+        primary = primary if primary is not None else 0
+    elif feature.score_type == "number":
+        primary = got.get("score") if got.get("score") is not None else 0
+    else:
+        primary = 0
+    if feature.sort == "asc":
+        return (primary, item["uuid"])
+    return (-primary, item["uuid"])
+
+
+@app.get("/api/features/{name}")
+def feature_browse(
+    name: str,
+    k: int = Query(60, le=500),
+    category: str | None = Query(default=None),
+):
+    feature = features_mod.by_name(name)
+    if feature is None:
+        raise HTTPException(404, "Unknown feature")
     index = get_index()
     index.refresh_if_changed()
-    n = len(index.meta)
+    ranked = [item for item in index.meta if _has_feature(item, name)]
+    if feature.flagged_only:
+        ranked = [
+            item for item in ranked
+            if item["features"][name].get("flag")
+            or (
+                item["features"][name].get("category")
+                not in (None, "none")
+                and feature.score_type == "category"
+            )
+        ]
+    if category:
+        wanted = category.strip().lower()
+        ranked = [
+            item for item in ranked
+            if (item["features"][name].get("category") or "").lower() == wanted
+        ]
+    ranked.sort(key=lambda item: _feature_sort_key(item, feature))
+    results = []
+    for item in ranked[:k]:
+        got = item["features"][name]
+        results.append({
+            **item,
+            "feature_score": got.get("score"),
+            "feature_reason": got.get("reason") or "",
+            "feature_category": got.get("category"),
+            "feature_flag": got.get("flag"),
+            "feature_detail": got.get("detail") or {},
+        })
+    return {
+        "feature": name,
+        "title": feature.title,
+        "label": feature.label,
+        "score_type": feature.score_type,
+        "sort": feature.sort,
+        "categories": list(feature.categories),
+        "total": len(index.meta),
+        "scored": len(ranked),
+        "results": results,
+    }
+
+
+@app.get("/api/search")
+def search(
+    q: str = Query(..., min_length=1, max_length=200),
+    k: int = Query(60, le=500),
+    min_aesthetic: float | None = Query(default=None, ge=1, le=10),
+    show_captures: bool = Query(default=False),
+):
+    index = get_index()
+    index.refresh_if_changed()
+    meta = index.meta
+    matrix = index.matrix
+    if not show_captures:
+        keep = [
+            i for i, item in enumerate(meta)
+            if not features_mod.is_hidden_capture(item.get("features") or {})
+        ]
+        meta = [meta[i] for i in keep]
+        matrix = matrix[keep] if keep else matrix[:0]
+    if min_aesthetic is not None:
+        keep = [
+            i for i, item in enumerate(meta)
+            if (_feature_score(item, "aesthetic") or 0) >= min_aesthetic
+        ]
+        meta = [meta[i] for i in keep]
+        matrix = matrix[keep] if keep else matrix[:0]
+    n = len(meta)
     if n == 0:
         return {"total": 0, "results": []}
     try:
@@ -225,13 +380,13 @@ def search(q: str = Query(..., min_length=1, max_length=200), k: int = Query(60,
     except RuntimeError as exc:
         # Same message the indexer raises. A generic 500 hides it from the page.
         raise HTTPException(503, str(exc)) from None
-    scores = index.matrix @ query
-    k = min(k, n)
-    top = np.argpartition(-scores, k - 1)[:k]
-    top = top[np.argsort(-scores[top])]
+    scores = matrix @ query
+    # Keyword lookup hits SQLite and does not touch the in-memory matrix, so a
+    # caption run can commit rows without blocking this request.
+    keywords = ranking.keyword_uuids(q)
     return {
         "total": n,
-        "results": [{**index.meta[i], "score": round(float(scores[i]), 4)} for i in top],
+        "results": ranking.fuse(scores, meta, keywords, min(k, n)),
     }
 
 

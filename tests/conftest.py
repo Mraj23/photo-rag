@@ -1,5 +1,5 @@
 import hashlib
-import json
+import json as jsonlib
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -15,7 +15,7 @@ class FakeResponse:
     def __init__(self, payload, status_code=200):
         self.status_code = status_code
         self._payload = payload
-        self.text = payload if isinstance(payload, str) else json.dumps(payload)
+        self.text = payload if isinstance(payload, str) else jsonlib.dumps(payload)
 
     def json(self):
         if not isinstance(self._payload, (dict, list)):
@@ -109,6 +109,62 @@ def ollama(monkeypatch):
 
     def post(self, url, json=None, timeout=None, **kwargs):
         calls.append({"url": url, "json": json, "timeout": timeout})
+        if url.rstrip("/").endswith("/api/show"):
+            return FakeResponse({
+                "model": (json or {}).get("model"),
+                "capabilities": ["completion", "vision"],
+            })
+        if url.rstrip("/").endswith("/api/chat"):
+            messages = (json or {}).get("messages") or []
+            images = []
+            content = ""
+            for message in messages:
+                images.extend(message.get("images") or [])
+                if isinstance(message.get("content"), str):
+                    content += message["content"]
+            material = images[0] if images else ""
+            digest = hashlib.sha256(material.encode()).hexdigest()[:12]
+            if "Look at this photo and reply with one JSON object" in content:
+                score = 1 + (int(digest[:2], 16) % 10)
+                payload = {}
+                if "Describe this photo so it can be found later" in content:
+                    payload["caption"] = (
+                        f"Test caption {digest}. Two people walking a dog on a beach "
+                        "at sunset, calm mood."
+                    )
+                if "How aesthetically pleasing" in content:
+                    payload["aesthetic"] = {"score": score, "reason": f"Test reason {digest}."}
+                if "technical quality" in content:
+                    payload["technical"] = {
+                        "score": max(1, score - 1),
+                        "reason": f"Clean enough {digest}.",
+                    }
+                if "meaningful moment" in content:
+                    payload["keeper"] = {
+                        "score": score,
+                        "reason": f"Worth another look {digest}.",
+                    }
+                if "whiteboard" in content and "screenshot" in content:
+                    payload["capture"] = {"category": "none"}
+                if "couple means two people" in content:
+                    payload["people"] = {
+                        "count": "couple", "pose": "candid", "energy": "calm",
+                    }
+                if "food, nature, city" in content:
+                    payload["scene"] = {"category": "nature"}
+                reply = jsonlib.dumps(payload)
+            elif content.startswith("How aesthetically"):
+                score = 1 + (int(digest[:2], 16) % 10)
+                reply = jsonlib.dumps({
+                    "score": score,
+                    "reason": f"Test reason {digest}.",
+                })
+            else:
+                reply = (
+                    f"Test caption {digest}. Two people walking a dog on a beach "
+                    "at sunset, calm mood."
+                )
+            return FakeResponse({"message": {"role": "assistant", "content": reply}})
         embeddings = [raw_vector(item).tolist() for item in json["input"]]
         return FakeResponse({"embeddings": embeddings})
 

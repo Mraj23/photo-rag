@@ -26,6 +26,7 @@
     }
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   body {
     margin: 0;
     background: var(--bg);
@@ -35,8 +36,35 @@
   header {
     position: sticky; top: 0; z-index: 2;
     background: var(--bg);
-    padding: 28px 24px 16px;
+    padding: 20px 24px 16px;
   }
+  .tabs { display: flex; flex-wrap: wrap; gap: 4px 18px; max-width: 900px; margin: 0 0 14px; }
+  .tab {
+    font: 15px/1.2 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+    color: var(--muted);
+    background: transparent;
+    border: 0;
+    border-bottom: 2px solid transparent;
+    padding: 6px 0;
+    cursor: pointer;
+  }
+  .tab[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--accent); }
+  .tab:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  .tools { display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: center; max-width: 900px; margin-top: 8px; }
+  .filter { color: var(--muted); font-size: 14px; display: inline-flex; align-items: center; gap: 8px; }
+  .filter select {
+    font: inherit; color: var(--ink); background: var(--surface);
+    border: 1px solid var(--line); border-radius: 999px; padding: 4px 10px;
+  }
+  .filter input { accent-color: var(--accent); }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; max-width: 900px; margin: 0 0 12px; }
+  .chip {
+    font: 13px/1.2 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+    color: var(--ink); background: transparent;
+    border: 1px solid var(--line); border-radius: 999px;
+    padding: 4px 10px; cursor: pointer;
+  }
+  .chip[aria-pressed="true"] { color: var(--bg); background: var(--accent); border-color: var(--accent); }
   .search {
     display: block; width: 100%; max-width: 900px;
     font: 600 clamp(28px, 5vw, 48px)/1.1 -apple-system, BlinkMacSystemFont, "SF Pro Display", system-ui, sans-serif;
@@ -72,11 +100,28 @@
   .grid { columns: 4 240px; column-gap: 10px; }
   .tile {
     display: block; width: 100%; margin: 0 0 10px; padding: 0;
+    position: relative;
     border: 0; border-radius: 6px; overflow: hidden;
     background: var(--surface); cursor: zoom-in;
     break-inside: avoid;
   }
   .tile img { display: block; width: 100%; height: auto; }
+  .tile .cap {
+    position: absolute; left: 0; right: 0; bottom: 0;
+    max-height: 4.8em; overflow: hidden;
+    padding: 20px 8px 8px;
+    background: linear-gradient(transparent, rgb(10 12 15 / 0.88));
+    color: #fff;
+    font-size: 12px; line-height: 1.35; text-align: left;
+    opacity: 0;
+  }
+  .tile:hover .cap, .tile:focus-visible .cap { opacity: 1; }
+  .badge {
+    position: absolute; top: 8px; left: 8px;
+    background: rgb(10 12 15 / 0.78); color: #fff;
+    font-size: 13px; font-weight: 600; line-height: 1.2;
+    padding: 3px 8px; border-radius: 999px;
+  }
   .tile:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
   .empty { max-width: 520px; color: var(--muted); padding-top: 40px; }
   .empty p { margin: 0 0 8px; }
@@ -87,7 +132,13 @@
     background: var(--surface); color: var(--ink); border-radius: 8px;
   }
   dialog::backdrop { background: rgb(10 12 15 / 0.82); }
-  dialog img { display: block; max-width: 100%; max-height: 82vh; margin: 0 auto; }
+  dialog { overflow: auto; }
+  dialog img { display: block; max-width: 100%; max-height: 68vh; margin: 0 auto; }
+  .caption {
+    margin: 0; padding: 14px 16px 0; max-width: 72ch;
+    font-size: 15px; line-height: 1.45; color: var(--ink);
+    white-space: pre-wrap;
+  }
   .meta { padding: 12px 16px; font-size: 14px; color: var(--muted); display: flex; gap: 16px; flex-wrap: wrap; }
   .meta strong { color: var(--ink); font-weight: 600; }
   @media (prefers-reduced-motion: no-preference) {
@@ -97,8 +148,25 @@
 </head>
 <body>
 <header>
+  <nav class="tabs" id="tabs" role="tablist" aria-label="Library views">
+    <button type="button" class="tab" id="tab-search" role="tab" aria-selected="true">Search</button>
+  </nav>
   <label for="q" class="visually-hidden" style="position:absolute;left:-9999px">Search your photos</label>
   <input id="q" class="search" type="search" placeholder="Describe a photo" autocomplete="off" autofocus>
+  <div class="tools" id="tools">
+    <label class="filter">Minimum aesthetic
+      <select id="minAesthetic">
+        <option value="">Any</option>
+        <option value="6">6+</option>
+        <option value="7">7+</option>
+        <option value="8">8+</option>
+      </select>
+    </label>
+    <label class="filter">
+      <input type="checkbox" id="showCaptures">
+      Show screenshots and documents
+    </label>
+  </div>
   <div class="bar">
     <p class="status" id="status" aria-live="polite"></p>
     <button type="button" class="index-btn" id="indexBtn">Index now</button>
@@ -106,6 +174,7 @@
   <p class="index-status" id="indexStatus" aria-live="polite"></p>
 </header>
 <main>
+  <div class="chips" id="chips" hidden></div>
   <div class="grid" id="grid"></div>
   <div class="empty" id="empty" hidden>
     <p>Type what's in the photo, the way you'd describe it to a friend.</p>
@@ -114,6 +183,7 @@
 </main>
 <dialog id="viewer">
   <img id="viewerImg" alt="">
+  <p class="caption" id="viewerCaption" hidden></p>
   <div class="meta" id="viewerMeta"></div>
 </dialog>
 <script>
@@ -123,11 +193,22 @@
   const empty = document.getElementById("empty");
   const viewer = document.getElementById("viewer");
   const viewerImg = document.getElementById("viewerImg");
+  const viewerCaption = document.getElementById("viewerCaption");
   const viewerMeta = document.getElementById("viewerMeta");
   const indexBtn = document.getElementById("indexBtn");
   const indexStatusEl = document.getElementById("indexStatus");
+  const tabs = document.getElementById("tabs");
+  const tools = document.getElementById("tools");
+  const minAesthetic = document.getElementById("minAesthetic");
+  const showCaptures = document.getElementById("showCaptures");
+  const chips = document.getElementById("chips");
+  const searchTab = document.getElementById("tab-search");
   let timer = null, seq = 0, photoTotal = 0, indexing = false;
   let pollTimer = null, watchGen = 0;
+  let activeTab = "search";
+  let activeChip = "all";
+  const featureTitles = {};
+  const featureMeta = {};
 
   const fmtDate = iso => iso
     ? new Date(iso).toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" })
@@ -169,7 +250,11 @@
     if (status.state === "running") {
       indexing = true;
       updateIndexButton();
-      indexStatusEl.textContent = "Indexing…";
+      const progress = status.progress;
+      indexStatusEl.textContent = progress && progress.total
+        ? `Indexing… ${Number(progress.done).toLocaleString()} of ${Number(progress.total).toLocaleString()}`
+          + (typeof progress.seconds === "number" ? ` · last photo ${progress.seconds.toFixed(1)}s` : "")
+        : "Indexing…";
       pollTimer = setTimeout(watchIndex, 1000);
       return;
     }
@@ -195,7 +280,8 @@
     // index.version changed when the run wrote anything, so the next stats or
     // search request reloads the in-memory index.
     if (wasRunning) {
-      if (q.value.trim()) await run(q.value);
+      if (activeTab !== "search") await loadFeature(activeTab);
+      else if (q.value.trim()) await run(q.value);
       else await showStats();
     }
   }
@@ -240,15 +326,96 @@
     }
   });
 
+  function selectTab(name) {
+    activeTab = name;
+    const searching = name === "search";
+    searchTab.setAttribute("aria-selected", searching ? "true" : "false");
+    q.hidden = !searching;
+    tools.hidden = !searching;
+    if (searching) chips.hidden = true;
+    for (const button of tabs.querySelectorAll("[data-feature]")) {
+      button.setAttribute("aria-selected", button.dataset.feature === name ? "true" : "false");
+    }
+    if (searching) {
+      if (q.value.trim()) run(q.value);
+      else { grid.replaceChildren(); showStats(); }
+    } else {
+      activeChip = "all";
+      loadFeature(name);
+    }
+  }
+
+  function renderChips(feature) {
+    const categories = feature.categories || [];
+    const usable = feature.flagged_only ? categories.filter(item => item !== "none") : categories;
+    chips.replaceChildren();
+    if (!usable.length) {
+      chips.hidden = true;
+      return;
+    }
+    chips.hidden = false;
+    const choices = feature.flagged_only ? usable : ["all", ...usable];
+    for (const choice of choices) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "chip";
+      button.textContent = choice === "all" ? "All" : choice;
+      button.setAttribute("aria-pressed", choice === activeChip ? "true" : "false");
+      button.addEventListener("click", () => {
+        activeChip = choice;
+        loadFeature(feature.name);
+      });
+      chips.append(button);
+    }
+  }
+
+  async function loadFeature(name) {
+    const mine = ++seq;
+    empty.hidden = true;
+    statusEl.textContent = "Loading…";
+    grid.replaceChildren();
+    const feature = featureMeta[name] || {};
+    renderChips(feature);
+    const params = new URLSearchParams({k: "60"});
+    if (activeChip && activeChip !== "all") params.set("category", activeChip);
+    try {
+      const response = await fetch(`/api/features/${encodeURIComponent(name)}?${params}`);
+      if (!response.ok) throw new Error(`Server returned ${response.status}`);
+      const body = await response.json();
+      if (mine !== seq || activeTab !== name) return;
+      const title = featureTitles[name] || body.title || name;
+      empty.hidden = true;
+      const shown = body.results.length.toLocaleString();
+      const scored = body.scored.toLocaleString();
+      if (!body.scored) {
+        statusEl.textContent = `Nothing here yet. Index the library to fill in ${title}.`;
+      } else if (body.sort === "asc") {
+        statusEl.textContent = `${shown} lowest of ${scored}`;
+      } else if (body.score_type === "boolean" || body.score_type === "category") {
+        statusEl.textContent = `${shown} of ${scored}`;
+      } else {
+        statusEl.textContent = `${shown} highest of ${scored}`;
+      }
+      grid.replaceChildren(...body.results.map(p => tile(p, name)));
+    } catch (e) {
+      if (mine !== seq) return;
+      statusEl.textContent = `Couldn't load scores: ${e.message}`;
+    }
+  }
+
   async function run(text) {
     const mine = ++seq;
+    if (activeTab !== "search") return;
     if (!text.trim()) { grid.replaceChildren(); showStats(); return; }
     empty.hidden = true;
     statusEl.textContent = "Searching…";
+    const params = new URLSearchParams({q: text});
+    if (minAesthetic.value) params.set("min_aesthetic", minAesthetic.value);
+    if (showCaptures.checked) params.set("show_captures", "true");
     try {
       let response;
       try {
-        response = await fetch(`/api/search?q=${encodeURIComponent(text)}`);
+        response = await fetch(`/api/search?${params}`);
       } catch (err) {
         throw new Error(`${err.message}. Check that server.py is running.`);
       }
@@ -269,15 +436,82 @@
     }
   }
 
-  function tile(p) {
+  function snippet(text, n) {
+    const flat = (text || "").replace(/\s+/g, " ").trim();
+    if (flat.length <= n) return flat;
+    return flat.slice(0, n - 1).trimEnd() + "…";
+  }
+
+  function featureGot(p, name) {
+    if (name && p.features && p.features[name]) return p.features[name];
+    if (typeof p.feature_score === "number" || p.feature_category || p.feature_detail) {
+      return {
+        score: p.feature_score,
+        reason: p.feature_reason || "",
+        category: p.feature_category,
+        flag: p.feature_flag,
+        detail: p.feature_detail || {},
+      };
+    }
+    return null;
+  }
+
+  function badgeText(name, got) {
+    if (!got) return "";
+    const kind = (featureMeta[name] || {}).score_type;
+    if (kind === "number" && typeof got.score === "number") return Number(got.score).toFixed(1);
+    if (kind === "category") return got.category || "";
+    if (kind === "boolean") return got.flag ? (featureTitles[name] || "Yes") : "";
+    const detail = got.detail || {};
+    return [detail.count, detail.pose, detail.energy].filter(Boolean).join(" · ");
+  }
+
+  function featureLine(name, got) {
+    if (!got) return "";
+    const kind = (featureMeta[name] || {}).score_type;
+    if (kind === "number" && typeof got.score === "number") {
+      return `${Number(got.score).toFixed(1)}${got.reason ? " — " + got.reason : ""}`;
+    }
+    if (kind === "category") return got.category || "";
+    if (kind === "boolean") {
+      const yes = got.flag ? "Yes" : "No";
+      return got.reason ? `${yes} — ${got.reason}` : yes;
+    }
+    const detail = got.detail || {};
+    return [detail.count, detail.pose, detail.energy].filter(Boolean).join(" · ");
+  }
+
+  function tile(p, featureName) {
+    const caption = (p.description || "").trim();
+    const got = featureName ? featureGot(p, featureName) : null;
+    const hover = (got && (got.reason || badgeText(featureName, got))) || caption;
     const b = document.createElement("button");
     b.className = "tile";
-    b.setAttribute("aria-label", `Open photo from ${fmtDate(p.date)}`);
+    const when = fmtDate(p.date);
+    b.setAttribute(
+      "aria-label",
+      hover ? `Open photo from ${when}. ${snippet(hover, 160)}` : `Open photo from ${when}`
+    );
     const img = document.createElement("img");
     img.src = `/thumbs/${p.uuid}.jpg`;
     img.loading = "lazy";
-    img.alt = p.labels.length ? p.labels.slice(0, 4).join(", ") : "";
+    img.alt = hover
+      ? snippet(hover, 200)
+      : (p.labels.length ? p.labels.slice(0, 4).join(", ") : "");
     b.append(img);
+    const badgeLabel = featureName ? badgeText(featureName, got) : "";
+    if (badgeLabel) {
+      const badge = document.createElement("span");
+      badge.className = "badge";
+      badge.textContent = badgeLabel;
+      b.append(badge);
+    }
+    if (hover) {
+      const cap = document.createElement("span");
+      cap.className = "cap";
+      cap.textContent = snippet(hover, 180);
+      b.append(cap);
+    }
     b.addEventListener("click", () => openViewer(p));
     return b;
   }
@@ -285,7 +519,10 @@
   function openViewer(p) {
     const thumb = `/thumbs/${p.uuid}.jpg`;
     const full = `/api/image/${p.uuid}`;
-    viewerImg.alt = p.labels.length ? p.labels.slice(0, 4).join(", ") : `Photo from ${fmtDate(p.date)}`;
+    const caption = (p.description || "").trim();
+    viewerImg.alt = caption || (p.labels.length ? p.labels.slice(0, 4).join(", ") : `Photo from ${fmtDate(p.date)}`);
+    viewerCaption.hidden = !caption;
+    viewerCaption.textContent = caption;
     viewerImg.dataset.uuid = p.uuid;
     viewerImg.src = thumb;
     const pre = new Image();
@@ -303,9 +540,50 @@
       viewerMeta.append(span);
     };
     add("Taken", fmtDate(p.date));
+    if (p.place) add("Place", p.place);
+    if (Array.isArray(p.persons) && p.persons.length) add("People", p.persons.join(", "));
     if (p.labels.length) add("Apple labels", p.labels.join(", "));
-    add("Match", p.score.toFixed(3));
+    const shown = new Set();
+    const addFeature = (name, got) => {
+      if (!got || shown.has(name)) return;
+      const line = featureLine(name, got);
+      if (!line) return;
+      shown.add(name);
+      add(featureTitles[name] || name, line);
+    };
+    if (p.features) {
+      for (const [name, got] of Object.entries(p.features)) addFeature(name, got);
+    }
+    if (typeof p.similarity === "number") add("Similarity", p.similarity.toFixed(3));
     viewer.showModal();
+  }
+
+  searchTab.addEventListener("click", () => selectTab("search"));
+  minAesthetic.addEventListener("change", () => { if (q.value.trim()) run(q.value); });
+  showCaptures.addEventListener("change", () => { if (q.value.trim()) run(q.value); });
+
+  async function loadFeatureTabs() {
+    try {
+      const response = await fetch("/api/features");
+      if (!response.ok) return;
+      const body = await response.json();
+      for (const feature of body.features || []) {
+        featureTitles[feature.name] = feature.label || feature.title;
+        featureMeta[feature.name] = feature;
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "tab";
+        button.role = "tab";
+        button.dataset.feature = feature.name;
+        button.setAttribute("aria-selected", "false");
+        button.textContent = feature.title;
+        button.addEventListener("click", () => selectTab(feature.name));
+        tabs.append(button);
+      }
+      if (!(body.features || []).some(feature => feature.name === "aesthetic")) {
+        tools.hidden = true;
+      }
+    } catch (err) { /* search still works without the feature tabs */ }
   }
 
   viewer.addEventListener("click", e => { if (e.target === viewer) viewer.close(); });
@@ -314,6 +592,7 @@
   document.querySelectorAll(".hint").forEach(h => h.addEventListener("click", () => { q.value = h.textContent; run(q.value); }));
   showStats();
   watchIndex();
+  loadFeatureTabs();
 </script>
 </body>
 </html>

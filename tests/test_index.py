@@ -11,7 +11,7 @@ from PIL import Image
 import db
 import embedder
 import index
-from embedder import MODEL_ID, Embedder
+from embedder import MODEL_ID
 from tests.conftest import FakePhoto, write_jpeg
 
 
@@ -20,7 +20,8 @@ def _rows():
     try:
         return conn.execute(
             "SELECT uuid, path, is_derivative, date_taken, date_modified, lat, lon, "
-            "labels, model, embedding, indexed_at FROM photos ORDER BY uuid"
+            "labels, model, embedding, indexed_at, description, caption_model, "
+            "place, albums, persons, document FROM photos ORDER BY uuid"
         ).fetchall()
     finally:
         conn.close()
@@ -34,8 +35,34 @@ def _unit(blob):
     return vec
 
 
-def _image_calls(ollama):
-    return [c for c in ollama if isinstance(c["json"]["input"][0], dict)]
+def _chat_content(call):
+    messages = (call.get("json") or {}).get("messages") or []
+    if not messages:
+        return ""
+    return messages[0].get("content") or ""
+
+
+def _caption_calls(ollama):
+    return [
+        c for c in ollama
+        if str(c["url"]).endswith("/api/chat")
+        and "Describe this photo so it can be found later" in _chat_content(c)
+    ]
+
+
+def _feature_calls(ollama):
+    return [
+        c for c in ollama
+        if str(c["url"]).endswith("/api/chat")
+        and "How aesthetically pleasing" in _chat_content(c)
+    ]
+
+
+def _document_embed_calls(ollama):
+    return [
+        c for c in ollama
+        if str(c["url"]).endswith("/api/embed") and c["json"]["input"] != ["warmup"]
+    ]
 
 
 def test_pick_file_and_needs_work(tmp_path):
@@ -82,13 +109,21 @@ def test_pick_file_and_needs_work(tmp_path):
     alt.path_preview = [str(p) for p in listed]
     assert index.pick_file(alt) == (str(listed[1]), 1)
 
+    from captioner import DEFAULT_CAPTION_MODEL, caption_id
+
     mod = "2024-06-01T15:30:00+00:00"
-    assert index.needs_work(None, mod, 0) is True
-    assert index.needs_work((mod, 0, MODEL_ID), mod, 0) is False
-    assert index.needs_work(("other", 0, MODEL_ID), mod, 0) is True
-    assert index.needs_work((mod, 1, MODEL_ID), mod, 0) is True
-    assert index.needs_work((mod, 1, MODEL_ID), mod, 1) is False
-    assert index.needs_work((mod, 0, "ollama:old"), mod, 0) is True
+    cid = caption_id(DEFAULT_CAPTION_MODEL)
+    doc = "a dog on a beach"
+    stored = (mod, 0, MODEL_ID, doc, cid, doc)
+    assert index.work_kind(None, mod, 0, cid, None) == "caption"
+    assert index.work_kind(stored, mod, 0, cid, doc) is None
+    assert index.work_kind(( "other", 0, MODEL_ID, doc, cid, doc), mod, 0, cid, doc) == "caption"
+    assert index.work_kind((mod, 1, MODEL_ID, doc, cid, doc), mod, 0, cid, doc) == "caption"
+    assert index.work_kind((mod, 1, MODEL_ID, doc, cid, doc), mod, 1, cid, doc) is None
+    assert index.work_kind((mod, 0, "ollama:old", doc, cid, doc), mod, 0, cid, doc) == "embed"
+    assert index.work_kind((mod, 0, MODEL_ID, None, None, None), mod, 0, cid, None) == "caption"
+    assert index.work_kind((mod, 0, MODEL_ID, doc, "gemma3:12b@1", doc), mod, 0, cid, doc) == "caption"
+    assert index.work_kind(stored, mod, 0, cid, doc + "\n\nAlbums: Trips.") == "embed"
 
 
 def test_new_photo_is_embedded_with_thumbnail(ollama, library, tmp_path, capsys):
@@ -107,12 +142,14 @@ def test_new_photo_is_embedded_with_thumbnail(ollama, library, tmp_path, capsys)
 
     index.main([])
     out = capsys.readouterr().out
-    assert "1 photos in scope, 1 to embed, 0 removed, 0 with no local file" in out
-    assert "Done. 1 embedded, 0 failed." in out
+    assert "1 photos in scope, 1 to caption, 0 to re-embed, 1 to score, 0 removed, 0 with no local file" in out
+    assert "Caption model: gemma3:4b" in out
+    assert "caption 1/1 beach" in out
+    assert "Done. 1 captioned, 0 re-embedded, 1 scored, 0 failed." in out
 
     rows = _rows()
     assert len(rows) == 1
-    uuid, stored_path, is_deriv, date_taken, date_modified, lat, lon, labels, model, blob, _ = rows[0]
+    uuid, stored_path, is_deriv, date_taken, date_modified, lat, lon, labels, model, blob, _ = rows[0][:11]
     assert uuid == "beach"
     assert stored_path == str(path)
     assert is_deriv == 0
@@ -131,18 +168,54 @@ def test_new_photo_is_embedded_with_thumbnail(ollama, library, tmp_path, capsys)
     assert thumb.size == (480, 320)
     assert db.VERSION_FILE.exists()
 
-    sent = _image_calls(ollama)
+    assert rows[0][11].startswith("Test caption ")
+    assert rows[0][12] == "gemma3:4b@1"
+    assert "Favorites" in rows[0][16]
+    assert "Beach" in rows[0][16]
+    assert "Dog" in rows[0][16]
+    assert "4 August 2023" in rows[0][16]
+    conn = db.connect()
+    try:
+        indexed = conn.execute(
+            "SELECT document FROM photos_fts WHERE uuid = ?", ("beach",)
+        ).fetchone()
+    finally:
+        conn.close()
+    assert indexed[0] == rows[0][16]
+    conn = db.connect()
+    try:
+        feature = conn.execute(
+            "SELECT name, score, reason, model FROM photo_features WHERE uuid = ? AND name = ?",
+            ("beach", "aesthetic"),
+        ).fetchone()
+    finally:
+        conn.close()
+    assert feature[0] == "aesthetic"
+    assert 1 <= feature[1] <= 10
+    assert feature[2].startswith("Test reason ")
+    assert feature[3] == "gemma3:4b#aesthetic@2"
+    assert len(_feature_calls(ollama)) == 1
+
+    sent = _caption_calls(ollama)
     assert len(sent) == 1
-    assert set(sent[0]["json"]["input"][0]) == {"image"}
-    assert embedder.QUERY_PREFIX not in sent[0]["json"]["input"][0]["image"]
-    decoded = Image.open(io.BytesIO(base64.b64decode(sent[0]["json"]["input"][0]["image"])))
-    assert max(decoded.size) <= 768
+    assert sent[0]["url"].startswith("http://127.0.0.1:11434/api/chat")
+    assert sent[0]["json"]["model"] == "gemma3:4b"
+    message = sent[0]["json"]["messages"][0]
+    assert message["role"] == "user"
+    assert "images" in message and "content" in message
+    decoded = Image.open(io.BytesIO(base64.b64decode(message["images"][0])))
+    assert decoded.format == "JPEG"
+    assert max(decoded.size) == 896
+    embedded = _document_embed_calls(ollama)
+    assert len(embedded) == 1
+    assert embedded[0]["json"]["input"][0].startswith(embedder.DOCUMENT_PREFIX)
+    assert rows[0][11] in embedded[0]["json"]["input"][0]
 
     # A second run with nothing changed does no embedding work.
     before = len(ollama)
     index.main([])
     assert len(ollama) == before
-    assert "0 to embed" in capsys.readouterr().out
+    assert "0 to caption, 0 to re-embed" in capsys.readouterr().out
 
 
 def test_edited_photo_is_reembedded(ollama, library, tmp_path):
@@ -192,6 +265,20 @@ def test_deleted_photo_removed_except_on_album_runs(ollama, library, tmp_path):
     assert {row[0] for row in _rows()} == {"fav"}
     assert not (db.THUMB_DIR / "other.jpg").exists()
     assert (db.THUMB_DIR / "fav.jpg").exists()
+    conn = db.connect()
+    try:
+        left = {row[0] for row in conn.execute("SELECT uuid FROM photos_fts")}
+    finally:
+        conn.close()
+    assert left == {"fav"}
+    conn = db.connect()
+    try:
+        features_left = {
+            row[0] for row in conn.execute("SELECT uuid FROM photo_features")
+        }
+    finally:
+        conn.close()
+    assert features_left == {"fav"}
 
 
 def test_preview_upgrades_to_original(ollama, library, tmp_path):
@@ -203,32 +290,40 @@ def test_preview_upgrades_to_original(ollama, library, tmp_path):
     library.photos_list.append(photo)
 
     index.main([])
-    uuid, path, is_deriv, *_ = _rows()[0]
-    assert uuid == "prev"
-    assert path == str(large)
-    assert is_deriv == 1
-    assert len(_image_calls(ollama)) == 1
+    row = _rows()[0]
+    assert row[0] == "prev"
+    assert row[1] == str(large)
+    assert row[2] == 1
+    assert len(_caption_calls(ollama)) == 1
 
     write_jpeg(original, size=(140, 100), color=(200, 180, 20))
     index.main([])
-    _, path, is_deriv, *_, blob, _ = _rows()[0]
-    assert path == str(original)
-    assert is_deriv == 0
-    assert len(_image_calls(ollama)) == 2
-    _unit(blob)
+    row = _rows()[0]
+    assert row[1] == str(original)
+    assert row[2] == 0
+    assert len(_caption_calls(ollama)) == 2
+    _unit(row[9])
 
 
-def test_model_id_change_reembeds(ollama, library, tmp_path, monkeypatch):
+def test_model_id_change_reembeds_without_a_new_caption(ollama, library, tmp_path, monkeypatch):
     library.photos_list.append(FakePhoto("m", write_jpeg(tmp_path / "m.jpg")))
     index.main([])
     assert _rows()[0][8] == MODEL_ID
-    calls = len(ollama)
+    caption = _rows()[0][11]
+    blob = _rows()[0][9]
+    chats = len(_caption_calls(ollama))
 
     monkeypatch.setattr(embedder, "MODEL_ID", "ollama:replacement:256")
     index.main([])
-    assert len(ollama) > calls
-    assert _rows()[0][8] == "ollama:replacement:256"
-    _unit(_rows()[0][9])
+    assert len(_caption_calls(ollama)) == chats
+    assert len(_document_embed_calls(ollama)) == 2
+    row = _rows()[0]
+    assert row[8] == "ollama:replacement:256"
+    assert row[11] == caption
+    # The caption text did not change, so a deterministic embedder returns the
+    # same vector. The new model id and the second embed call are the signal.
+    assert row[9] == blob
+    _unit(row[9])
 
 
 def test_lock_stops_overlapping_run(tmp_path, capsys):
@@ -264,28 +359,30 @@ def test_lock_stops_overlapping_run(tmp_path, capsys):
 
 
 def test_progress_survives_mid_run_crash(ollama, library, tmp_path, monkeypatch):
+    from captioner import Captioner
+
     for i in range(4):
         library.photos_list.append(
             FakePhoto(f"p{i}", write_jpeg(tmp_path / f"p{i}.jpg", color=(i * 40, 10, 80)))
         )
-    monkeypatch.setattr(index, "BATCH_SIZE", 2)
 
     state = {"raise": True, "n": 0}
-    real_images = Embedder.images
+    real_extract = Captioner.extract
 
-    def wrapped(self, images):
+    def wrapped(self, image, *, include_caption, features):
         state["n"] += 1
-        if state["raise"] and state["n"] >= 2:
+        if state["raise"] and state["n"] >= 3:
             raise RuntimeError("simulated crash")
-        return real_images(self, images)
+        return real_extract(self, image, include_caption=include_caption, features=features)
 
-    monkeypatch.setattr(Embedder, "images", wrapped)
+    monkeypatch.setattr(Captioner, "extract", wrapped)
     with pytest.raises(RuntimeError, match="simulated crash"):
         index.main([])
 
     assert {row[0] for row in _rows()} == {"p0", "p1"}
     assert (db.THUMB_DIR / "p0.jpg").exists()
     assert (db.THUMB_DIR / "p1.jpg").exists()
+    # Fewer than PUBLISH_EVERY photos were committed, so search is not poked yet.
     assert not db.VERSION_FILE.exists()
     kept = _rows()[0][10]
 
@@ -293,8 +390,8 @@ def test_progress_survives_mid_run_crash(ollama, library, tmp_path, monkeypatch)
     state["n"] = 0
     index.main([])
     assert {row[0] for row in _rows()} == {"p0", "p1", "p2", "p3"}
-    assert _rows()[0][10] == kept  # p0 was not embedded again
-    assert state["n"] == 1  # only the remaining batch
+    assert _rows()[0][10] == kept  # p0 was not captioned again
+    assert state["n"] == 2  # only the photos that had not landed
     assert db.VERSION_FILE.exists()
 
 
@@ -342,7 +439,7 @@ def test_missing_and_corrupt_files(ollama, library, tmp_path, capsys):
     library.photos_list.append(FakePhoto("offline", tmp_path / "not-downloaded.jpg"))
     index.main([])
     captured = capsys.readouterr()
-    assert "0 to embed" in captured.out
+    assert "0 to caption, 0 to re-embed" in captured.out
     assert "1 with no local file" in captured.out
     assert _rows() == []
     assert not db.VERSION_FILE.exists()
@@ -353,7 +450,7 @@ def test_missing_and_corrupt_files(ollama, library, tmp_path, capsys):
     index.main([])
     err = capsys.readouterr()
     assert "skip bad:" in err.err
-    assert "0 embedded, 1 failed." in err.out
+    assert "0 captioned, 0 re-embedded, 0 scored, 1 failed." in err.out
     assert _rows() == []
 
 
@@ -387,26 +484,26 @@ def test_thumbnail_only_photo_is_indexed_then_upgraded(ollama, library, tmp_path
     library.photos_list.append(photo)
 
     index.main([])
-    uuid, path, is_deriv, *_ = _rows()[0]
-    assert uuid == "icloud"
-    assert path == str(thumb)
-    assert is_deriv == 1
+    row = _rows()[0]
+    assert row[0] == "icloud"
+    assert row[1] == str(thumb)
+    assert row[2] == 1
     assert (db.THUMB_DIR / "icloud.jpg").exists()
-    assert len(_image_calls(ollama)) == 1
+    assert len(_caption_calls(ollama)) == 1
 
-    # The thumbnail is already embedded. A later run leaves it alone.
+    # The thumbnail is already captioned. A later run leaves it alone.
     index.main([])
-    assert len(_image_calls(ollama)) == 1
+    assert len(_caption_calls(ollama)) == 1
     assert _rows()[0][1] == str(thumb)
     assert _rows()[0][2] == 1
 
     write_jpeg(original, size=(400, 300), color=(200, 180, 20))
     index.main([])
-    _, path, is_deriv, *_, blob, _ = _rows()[0]
-    assert path == str(original)
-    assert is_deriv == 0
-    assert len(_image_calls(ollama)) == 2
-    _unit(blob)
+    row = _rows()[0]
+    assert row[1] == str(original)
+    assert row[2] == 0
+    assert len(_caption_calls(ollama)) == 2
+    _unit(row[9])
 
 
 def test_pick_file_stays_clean_on_mocks(tmp_path):
@@ -418,3 +515,237 @@ def test_pick_file_stays_clean_on_mocks(tmp_path):
     photo.hasadjustments = False
     photo.path_derivatives = []
     assert index.pick_file(photo) == (None, None)
+
+
+def test_metadata_is_stored_with_the_caption_and_not_sent_to_the_model(ollama, library, tmp_path):
+    class Place:
+        def __init__(self):
+            self.name = ""
+            self.names = type("Names", (), {
+                "city": "Carmel-by-the-Sea",
+                "state_province": "California",
+                "country": "United States",
+            })()
+
+    path = write_jpeg(tmp_path / "named.jpg", color=(20, 40, 60))
+    photo = FakePhoto("named", path, labels=["Beach"], albums=["Summer"])
+    photo.place = Place()
+    photo.persons = ["Sam", "Mina"]
+    photo.title = "Low tide"
+    photo.description = "Sam's favorite cove"
+    photo.keywords = ["vacation"]
+    library.photos_list.append(photo)
+    index.main([])
+
+    row = _rows()[0]
+    assert row[13] == "Carmel-by-the-Sea, California, United States"
+    assert json.loads(row[14]) == ["Summer"]
+    assert json.loads(row[15]) == ["Sam", "Mina"]
+    document = row[16]
+    assert "Place: Carmel-by-the-Sea, California, United States" in document
+    assert "People: Sam, Mina" in document
+    assert "Title: Low tide" in document
+    assert "Notes: Sam's favorite cove" in document
+    assert "Keywords: vacation" in document
+    assert "Albums: Summer" in document
+    prompt = _caption_calls(ollama)[0]["json"]["messages"][0]["content"]
+    assert "Sam" not in prompt
+    assert "Carmel" not in prompt
+
+    # An album rename re-embeds the same caption. The vision model stays idle.
+    chats = len(_caption_calls(ollama))
+    blob = row[9]
+    photo.albums = ["Summer", "Trips"]
+    index.main([])
+    assert len(_caption_calls(ollama)) == chats
+    updated = _rows()[0]
+    assert updated[11] == row[11]
+    assert "Trips" in updated[16]
+    assert updated[9] != blob
+
+
+def test_caption_model_is_configurable(ollama, library, tmp_path, monkeypatch):
+    library.photos_list.append(FakePhoto("m", write_jpeg(tmp_path / "m.jpg")))
+    monkeypatch.setenv("PHOTOSEARCH_CAPTION_MODEL", "gemma3:12b")
+    index.main([])
+    assert _rows()[0][12] == "gemma3:12b@1"
+    assert _caption_calls(ollama)[-1]["json"]["model"] == "gemma3:12b"
+
+    chats = len(_caption_calls(ollama))
+    index.main(["--caption-model", "gemma3:27b"])
+    assert len(_caption_calls(ollama)) == chats + 1
+    assert _rows()[0][12] == "gemma3:27b@1"
+    assert _caption_calls(ollama)[-1]["json"]["model"] == "gemma3:27b"
+
+
+def test_already_indexed_photo_without_a_caption_is_captioned(ollama, library, tmp_path):
+    import sqlite3
+
+    path = write_jpeg(tmp_path / "legacy.jpg", color=(8, 8, 8))
+    taken = datetime(2021, 5, 2, 12, 0, tzinfo=timezone.utc)
+    photo = FakePhoto("legacy", path, date=taken, labels=["Tree"])
+    library.photos_list.append(photo)
+
+    db.DATA_DIR.mkdir(parents=True, exist_ok=True)
+    blob = np.ones(embedder.DIM, dtype=np.float32).tobytes()
+    legacy = sqlite3.connect(db.DB_PATH)
+    legacy.execute(
+        """CREATE TABLE photos (
+            uuid TEXT PRIMARY KEY,
+            path TEXT NOT NULL,
+            is_derivative INTEGER NOT NULL,
+            date_taken TEXT,
+            date_modified TEXT NOT NULL,
+            lat REAL,
+            lon REAL,
+            labels TEXT,
+            model TEXT NOT NULL,
+            embedding BLOB NOT NULL,
+            indexed_at TEXT NOT NULL
+        )"""
+    )
+    legacy.execute(
+        "INSERT INTO photos VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        ("legacy", str(path), 0, taken.isoformat(), taken.isoformat(),
+         37.7, -122.4, '["Tree"]', MODEL_ID, blob, taken.isoformat()),
+    )
+    legacy.commit()
+    legacy.close()
+
+    index.main([])
+    row = _rows()[0]
+    assert row[11].startswith("Test caption ")
+    assert row[12] == "gemma3:4b@1"
+    assert row[9] != blob
+    assert row[8] == MODEL_ID
+    _unit(row[9])
+    assert "Tree" in row[16]
+
+
+def test_missing_caption_model_writes_nothing(ollama, library, tmp_path, monkeypatch):
+    from tests.conftest import FakeResponse, raw_vector
+
+    kept = write_jpeg(tmp_path / "kept.jpg", color=(8, 8, 8))
+    library.photos_list.append(FakePhoto("kept", kept))
+    index.main([])
+    version = db.VERSION_FILE.read_text()
+    thumb = (db.THUMB_DIR / "kept.jpg").read_bytes()
+
+    library.photos_list.append(FakePhoto("fresh", write_jpeg(tmp_path / "fresh.jpg")))
+
+    def post(self, url, json=None, timeout=None, **kwargs):
+        if str(url).endswith("/api/show"):
+            return FakeResponse("missing", status_code=404)
+        embeddings = [raw_vector(item).tolist() for item in json["input"]]
+        return FakeResponse({"embeddings": embeddings})
+
+    monkeypatch.setattr(requests.Session, "post", post)
+    with pytest.raises(RuntimeError, match=r"ollama pull gemma3:4b") as exc:
+        index.main([])
+    assert "not installed" in str(exc.value)
+    assert [row[0] for row in _rows()] == ["kept"]
+    assert (db.THUMB_DIR / "kept.jpg").read_bytes() == thumb
+    assert not (db.THUMB_DIR / "fresh.jpg").exists()
+    assert db.VERSION_FILE.read_text() == version
+
+
+def test_empty_caption_is_a_per_photo_failure(ollama, library, tmp_path, monkeypatch, capsys):
+    from tests.conftest import FakeResponse
+
+    library.photos_list.append(FakePhoto("blank", write_jpeg(tmp_path / "blank.jpg")))
+
+    def post(self, url, json=None, timeout=None, **kwargs):
+        ollama.append({"url": url, "json": json, "timeout": timeout})
+        if str(url).endswith("/api/show"):
+            return FakeResponse({"capabilities": ["vision"]})
+        if str(url).endswith("/api/chat"):
+            return FakeResponse({"message": {"content": "  \n"}})
+        from tests.conftest import raw_vector
+        embeddings = [raw_vector(item).tolist() for item in json["input"]]
+        return FakeResponse({"embeddings": embeddings})
+
+    monkeypatch.setattr(requests.Session, "post", post)
+    index.main([])
+    captured = capsys.readouterr()
+    assert "skip blank: empty caption" in captured.err
+    assert "0 captioned, 0 re-embedded, 0 scored, 1 failed." in captured.out
+    assert _rows() == []
+    assert not db.VERSION_FILE.exists()
+
+
+def test_missing_feature_is_scored_without_a_new_caption(ollama, library, tmp_path):
+    library.photos_list.append(FakePhoto("solo", write_jpeg(tmp_path / "solo.jpg")))
+    index.main([])
+    captions = len(_caption_calls(ollama))
+    judged = len(_feature_calls(ollama))
+    conn = db.connect()
+    conn.execute("DELETE FROM photo_features")
+    conn.commit()
+    conn.close()
+
+    index.main([])
+    assert len(_caption_calls(ollama)) == captions
+    assert len(_feature_calls(ollama)) == judged + 1
+    conn = db.connect()
+    try:
+        row = conn.execute(
+            "SELECT score, reason FROM photo_features WHERE uuid = ?", ("solo",)
+        ).fetchone()
+    finally:
+        conn.close()
+    assert row[1].startswith("Test reason ")
+
+
+def test_feature_prompt_change_rescores_without_a_new_caption(ollama, library, tmp_path, monkeypatch):
+    import features
+
+    library.photos_list.append(FakePhoto("solo", write_jpeg(tmp_path / "solo.jpg")))
+    index.main([])
+    captions = len(_caption_calls(ollama))
+    judged = len(_feature_calls(ollama))
+    revised = features.Feature(
+        name="aesthetic",
+        title="Most aesthetic",
+        label="Aesthetic",
+        prompt=features.AESTHETIC_PROMPT,
+        prompt_version="3",
+        score_type="number",
+        score_min=1,
+        score_max=10,
+    )
+    monkeypatch.setattr(features, "FEATURES", (revised,))
+    index.main([])
+    assert len(_caption_calls(ollama)) == captions
+    assert len(_feature_calls(ollama)) == judged + 1
+    conn = db.connect()
+    try:
+        model = conn.execute("SELECT model FROM photo_features").fetchone()[0]
+    finally:
+        conn.close()
+    assert model == "gemma3:4b#aesthetic@3"
+
+
+def test_bad_feature_json_keeps_the_caption(ollama, library, tmp_path, monkeypatch, capsys):
+    from captioner import CaptionError, Captioner
+
+    library.photos_list.append(FakePhoto("solo", write_jpeg(tmp_path / "solo.jpg")))
+
+    def boom(self, image, *, include_caption, features):
+        from features import VisionParse
+        return VisionParse(
+            caption="Test caption kept." if include_caption else None,
+            values={},
+            errors={feature.name: "no JSON object in the feature response" for feature in features},
+        )
+
+    monkeypatch.setattr(Captioner, "extract", boom)
+    index.main([])
+    captured = capsys.readouterr()
+    assert "skip solo aesthetic: no JSON object" in captured.err
+    assert _rows()[0][11].startswith("Test caption ")
+    conn = db.connect()
+    try:
+        count = conn.execute("SELECT COUNT(*) FROM photo_features").fetchone()[0]
+    finally:
+        conn.close()
+    assert count == 0
