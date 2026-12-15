@@ -26,6 +26,7 @@
     }
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   body {
     margin: 0;
     background: var(--bg);
@@ -35,8 +36,40 @@
   header {
     position: sticky; top: 0; z-index: 2;
     background: var(--bg);
-    padding: 28px 24px 16px;
+    padding: 20px 24px 16px;
   }
+  .tabs { display: flex; flex-wrap: wrap; gap: 4px 18px; max-width: 900px; margin: 0 0 14px; }
+  .tab {
+    font: 15px/1.2 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+    color: var(--muted);
+    background: transparent;
+    border: 0;
+    border-bottom: 2px solid transparent;
+    padding: 6px 0;
+    cursor: pointer;
+  }
+  .tab[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--accent); }
+  .tab:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  .tools { max-width: 900px; margin-top: 8px; }
+  .slider-row, #chipGroups { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin-top: 8px; }
+  .slider-row label, .group { color: var(--muted); font-size: 13px; display: inline-flex; align-items: center; gap: 8px; }
+  .group { flex-wrap: wrap; }
+  input[type="range"] { width: 88px; accent-color: var(--accent); }
+  .chip .x { margin-left: 6px; }
+  .filter { color: var(--muted); font-size: 14px; display: inline-flex; align-items: center; gap: 8px; }
+  .filter select {
+    font: inherit; color: var(--ink); background: var(--surface);
+    border: 1px solid var(--line); border-radius: 999px; padding: 4px 10px;
+  }
+  .filter input { accent-color: var(--accent); }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; max-width: 900px; margin: 0 0 12px; }
+  .chip {
+    font: 13px/1.2 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+    color: var(--ink); background: transparent;
+    border: 1px solid var(--line); border-radius: 999px;
+    padding: 4px 10px; cursor: pointer;
+  }
+  .chip[aria-pressed="true"] { color: var(--bg); background: var(--accent); border-color: var(--accent); }
   .search {
     display: block; width: 100%; max-width: 900px;
     font: 600 clamp(28px, 5vw, 48px)/1.1 -apple-system, BlinkMacSystemFont, "SF Pro Display", system-ui, sans-serif;
@@ -72,11 +105,28 @@
   .grid { columns: 4 240px; column-gap: 10px; }
   .tile {
     display: block; width: 100%; margin: 0 0 10px; padding: 0;
+    position: relative;
     border: 0; border-radius: 6px; overflow: hidden;
     background: var(--surface); cursor: zoom-in;
     break-inside: avoid;
   }
   .tile img { display: block; width: 100%; height: auto; }
+  .tile .cap {
+    position: absolute; left: 0; right: 0; bottom: 0;
+    max-height: 4.8em; overflow: hidden;
+    padding: 20px 8px 8px;
+    background: linear-gradient(transparent, rgb(10 12 15 / 0.88));
+    color: #fff;
+    font-size: 12px; line-height: 1.35; text-align: left;
+    opacity: 0;
+  }
+  .tile:hover .cap, .tile:focus-visible .cap { opacity: 1; }
+  .badge {
+    position: absolute; top: 8px; left: 8px;
+    background: rgb(10 12 15 / 0.78); color: #fff;
+    font-size: 13px; font-weight: 600; line-height: 1.2;
+    padding: 3px 8px; border-radius: 999px;
+  }
   .tile:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
   .empty { max-width: 520px; color: var(--muted); padding-top: 40px; }
   .empty p { margin: 0 0 8px; }
@@ -87,7 +137,13 @@
     background: var(--surface); color: var(--ink); border-radius: 8px;
   }
   dialog::backdrop { background: rgb(10 12 15 / 0.82); }
-  dialog img { display: block; max-width: 100%; max-height: 82vh; margin: 0 auto; }
+  dialog { overflow: auto; }
+  dialog img { display: block; max-width: 100%; max-height: 68vh; margin: 0 auto; }
+  .caption {
+    margin: 0; padding: 14px 16px 0; max-width: 72ch;
+    font-size: 15px; line-height: 1.45; color: var(--ink);
+    white-space: pre-wrap;
+  }
   .meta { padding: 12px 16px; font-size: 14px; color: var(--muted); display: flex; gap: 16px; flex-wrap: wrap; }
   .meta strong { color: var(--ink); font-weight: 600; }
   @media (prefers-reduced-motion: no-preference) {
@@ -97,8 +153,18 @@
 </head>
 <body>
 <header>
+  <nav class="tabs" id="tabs" role="tablist" aria-label="Library views">
+    <button type="button" class="tab" id="tab-search" role="tab" aria-selected="true">Search</button>
+  </nav>
   <label for="q" class="visually-hidden" style="position:absolute;left:-9999px">Search your photos</label>
   <input id="q" class="search" type="search" placeholder="Describe a photo" autocomplete="off" autofocus>
+  <div class="tools" id="tools">
+    <div class="slider-row" id="minRow"></div>
+    <div class="slider-row" id="boostRow"></div>
+    <div id="chipGroups"></div>
+    <label class="filter"><input type="checkbox" id="wallpaperOnly"> Wallpaper only</label>
+  </div>
+  <div class="chips" id="chips" hidden></div>
   <div class="bar">
     <p class="status" id="status" aria-live="polite"></p>
     <button type="button" class="index-btn" id="indexBtn">Index now</button>
@@ -106,6 +172,7 @@
   <p class="index-status" id="indexStatus" aria-live="polite"></p>
 </header>
 <main>
+  <div class="chips" id="browseChips" hidden></div>
   <div class="grid" id="grid"></div>
   <div class="empty" id="empty" hidden>
     <p>Type what's in the photo, the way you'd describe it to a friend.</p>
@@ -114,6 +181,7 @@
 </main>
 <dialog id="viewer">
   <img id="viewerImg" alt="">
+  <p class="caption" id="viewerCaption" hidden></p>
   <div class="meta" id="viewerMeta"></div>
 </dialog>
 <script>
@@ -123,11 +191,46 @@
   const empty = document.getElementById("empty");
   const viewer = document.getElementById("viewer");
   const viewerImg = document.getElementById("viewerImg");
+  const viewerCaption = document.getElementById("viewerCaption");
   const viewerMeta = document.getElementById("viewerMeta");
   const indexBtn = document.getElementById("indexBtn");
   const indexStatusEl = document.getElementById("indexStatus");
+  const tabs = document.getElementById("tabs");
+  const tools = document.getElementById("tools");
+  const chips = document.getElementById("chips");
+  const browseChips = document.getElementById("browseChips");
+  const boostRow = document.getElementById("boostRow");
+  const wallpaperOnly = document.getElementById("wallpaperOnly");
+  const searchTab = document.getElementById("tab-search");
   let timer = null, seq = 0, photoTotal = 0, indexing = false;
   let pollTimer = null, watchGen = 0;
+  let activeTab = "search";
+  const featureTitles = {};
+  const featureMeta = {};
+  // Search params: min_aesthetic, min_technical, min_keeper,
+  // boost_aesthetic, boost_technical, boost_keeper,
+  // scene, people, pose, energy, capture, wallpaper.
+  const GROUPS = {
+    scene: ["food", "nature", "city", "travel", "pets", "events", "other"],
+    people: ["none", "solo", "couple", "group"],
+    pose: ["candid", "posed", "mixed", "none"],
+    energy: ["calm", "lively", "intense"],
+    capture: ["none", "screenshot", "receipt", "document", "whiteboard", "meme"],
+  };
+  const GROUP_LABEL = {
+    scene: "Scene", people: "People", pose: "Pose", energy: "Energy", capture: "Capture",
+  };
+  const state = {
+    min: {aesthetic: 0, technical: 0, keeper: 0},
+    boost: {aesthetic: 0, technical: 0, keeper: 0},
+    scene: new Set(),
+    people: new Set(),
+    pose: new Set(),
+    energy: new Set(),
+    capture: new Set(),
+    captureAny: false,
+    wallpaper: false,
+  };
 
   const fmtDate = iso => iso
     ? new Date(iso).toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" })
@@ -169,7 +272,11 @@
     if (status.state === "running") {
       indexing = true;
       updateIndexButton();
-      indexStatusEl.textContent = "Indexing…";
+      const progress = status.progress;
+      indexStatusEl.textContent = progress && progress.total
+        ? `Indexing… ${Number(progress.done).toLocaleString()} of ${Number(progress.total).toLocaleString()}`
+          + (typeof progress.seconds === "number" ? ` · last photo ${progress.seconds.toFixed(1)}s` : "")
+        : "Indexing…";
       pollTimer = setTimeout(watchIndex, 1000);
       return;
     }
@@ -195,7 +302,8 @@
     // index.version changed when the run wrote anything, so the next stats or
     // search request reloads the in-memory index.
     if (wasRunning) {
-      if (q.value.trim()) await run(q.value);
+      if (activeTab !== "search") await loadFeature(activeTab);
+      else if (q.value.trim()) await run(q.value);
       else await showStats();
     }
   }
@@ -240,15 +348,331 @@
     }
   });
 
+  function buildControls() {
+    const mins = [
+      ["aesthetic", "Aesthetic"],
+      ["technical", "Technical"],
+      ["keeper", "Keeper"],
+    ];
+    const minRow = document.getElementById("minRow");
+    for (const [name, label] of mins) {
+      const wrap = document.createElement("label");
+      wrap.textContent = label + " ≥ ";
+      const value = document.createElement("span");
+      value.id = "minLabel-" + name;
+      value.textContent = "any";
+      const input = document.createElement("input");
+      input.type = "range";
+      input.min = "0";
+      input.max = "10";
+      input.step = "1";
+      input.value = "0";
+      input.id = "min_" + name;
+      input.dataset.min = name;
+      input.addEventListener("input", () => {
+        state.min[name] = Number(input.value);
+        value.textContent = state.min[name] ? String(state.min[name]) : "any";
+      });
+      input.addEventListener("change", () => refreshView());
+      wrap.append(input, value);
+      minRow.append(wrap);
+    }
+    const boosts = [
+      ["aesthetic", "Prefer aesthetic"],
+      ["technical", "Prefer sharp"],
+      ["keeper", "Prefer keepers"],
+    ];
+    for (const [name, label] of boosts) {
+      const wrap = document.createElement("label");
+      wrap.textContent = label + " ";
+      const input = document.createElement("input");
+      input.type = "range";
+      input.min = "0";
+      input.max = "1";
+      input.step = "0.25";
+      input.value = "0";
+      input.id = "boost_" + name;
+      input.dataset.boost = name;
+      input.addEventListener("input", () => { state.boost[name] = Number(input.value); });
+      input.addEventListener("change", () => refreshView());
+      wrap.append(input);
+      boostRow.append(wrap);
+    }
+    const groups = document.getElementById("chipGroups");
+    for (const [key, values] of Object.entries(GROUPS)) {
+      const group = document.createElement("div");
+      group.className = "group";
+      group.dataset.group = key;
+      const title = document.createElement("span");
+      title.textContent = GROUP_LABEL[key];
+      group.append(title);
+      for (const value of values) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "chip";
+        button.textContent = value;
+        button.dataset.group = key;
+        button.dataset.value = value;
+        button.addEventListener("click", () => toggleGroup(key, value));
+        group.append(button);
+      }
+      if (key === "capture") {
+        const any = document.createElement("button");
+        any.type = "button";
+        any.className = "chip";
+        any.textContent = "all";
+        any.dataset.group = "capture";
+        any.dataset.value = "any";
+        any.addEventListener("click", () => {
+          state.captureAny = true;
+          state.capture.clear();
+          paintControls();
+          refreshView();
+        });
+        group.append(any);
+      }
+      groups.append(group);
+    }
+    paintControls();
+  }
+
+  function toggleGroup(key, value) {
+    if (key === "capture") state.captureAny = false;
+    const set = state[key];
+    if (set.has(value)) set.delete(value);
+    else set.add(value);
+    if (key === "capture" && set.size === 0) state.captureAny = true;
+    paintControls();
+    refreshView();
+  }
+
+  function paintControls() {
+    for (const name of Object.keys(state.min)) {
+      const input = document.getElementById("min_" + name);
+      const label = document.getElementById("minLabel-" + name);
+      if (input) input.value = String(state.min[name]);
+      if (label) label.textContent = state.min[name] ? String(state.min[name]) : "any";
+    }
+    for (const name of Object.keys(state.boost)) {
+      const input = document.getElementById("boost_" + name);
+      if (input) input.value = String(state.boost[name]);
+    }
+    wallpaperOnly.checked = state.wallpaper;
+    for (const button of document.querySelectorAll("#chipGroups .chip")) {
+      const on = button.dataset.value === "any"
+        ? state.captureAny
+        : state[button.dataset.group].has(button.dataset.value);
+      button.setAttribute("aria-pressed", on ? "true" : "false");
+    }
+    paintActive();
+  }
+
+  function paintActive() {
+    const items = [];
+    for (const [name, value] of Object.entries(state.min)) {
+      if (value > 0) items.push({label: `${name} ≥ ${value}`, clear: () => { state.min[name] = 0; }});
+    }
+    for (const key of ["scene", "people", "pose", "energy", "capture"]) {
+      for (const value of state[key]) {
+        items.push({
+          label: `${GROUP_LABEL[key]}: ${value}`,
+          clear: () => {
+            state[key].delete(value);
+            if (key === "capture" && state.capture.size === 0) state.captureAny = true;
+          },
+        });
+      }
+    }
+    if (state.captureAny) items.push({label: "All captures", clear: () => { state.captureAny = false; state.capture = new Set(); }});
+    else if (state.capture.size === 0) {
+      items.push({label: "Hide screenshots", clear: () => { state.captureAny = true; }});
+    }
+    if (state.wallpaper) items.push({label: "Wallpaper only", clear: () => { state.wallpaper = false; }});
+    for (const [name, value] of Object.entries(state.boost)) {
+      if (value > 0 && activeTab === "search") {
+        const title = name === "technical" ? "sharp" : name === "keeper" ? "keepers" : name;
+        items.push({label: `Prefer ${title}`, clear: () => { state.boost[name] = 0; }});
+      }
+    }
+    chips.replaceChildren();
+    chips.hidden = items.length === 0;
+    for (const item of items) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "chip";
+      button.setAttribute("aria-pressed", "true");
+      button.textContent = item.label + " ×";
+      button.addEventListener("click", () => { item.clear(); paintControls(); refreshView(); });
+      chips.append(button);
+    }
+  }
+
+  function filterParams(params) {
+    for (const [name, value] of Object.entries(state.min)) {
+      if (value > 0) params.set("min_" + name, String(value));
+    }
+    if (activeTab === "search") {
+      for (const [name, value] of Object.entries(state.boost)) {
+        if (value > 0) params.set("boost_" + name, String(value));
+      }
+    }
+    for (const key of ["scene", "people", "pose", "energy"]) {
+      for (const value of state[key]) params.append(key, value);
+    }
+    if (state.captureAny) params.append("capture", "any");
+    else for (const value of state.capture) params.append("capture", value);
+    if (state.wallpaper) params.set("wallpaper", "true");
+    return params;
+  }
+
+  function writeUrl() {
+    const params = filterParams(new URLSearchParams());
+    if (q.value.trim()) params.set("q", q.value.trim());
+    if (activeTab !== "search") params.set("tab", activeTab);
+    const next = params.toString();
+    const path = next ? `?${next}` : location.pathname;
+    if (path !== location.search && !(path === location.pathname && !location.search)) {
+      history.replaceState(null, "", next ? `?${next}` : location.pathname);
+    }
+  }
+
+  function readUrl() {
+    const params = new URLSearchParams(location.search);
+    if (![...params.keys()].length) return;
+    for (const name of Object.keys(state.min)) {
+      const raw = Number(params.get("min_" + name));
+      state.min[name] = raw > 0 ? raw : 0;
+      const boost = Number(params.get("boost_" + name));
+      state.boost[name] = boost > 0 ? boost : 0;
+    }
+    for (const key of ["scene", "people", "pose", "energy"]) {
+      state[key] = new Set(params.getAll(key).map(value => value.toLowerCase()));
+    }
+    if (params.has("capture")) {
+      const values = params.getAll("capture").map(value => value.toLowerCase());
+      if (values.includes("any")) {
+        state.captureAny = true;
+        state.capture = new Set();
+      } else {
+        state.captureAny = false;
+        state.capture = new Set(values);
+      }
+    }
+    state.wallpaper = params.get("wallpaper") === "true";
+    if (params.get("q")) q.value = params.get("q");
+    const tab = params.get("tab");
+    if (tab) activeTab = tab;
+  }
+
+  function refreshView() {
+    writeUrl();
+    if (activeTab === "search") {
+      if (q.value.trim()) run(q.value);
+      else { grid.replaceChildren(); showStats(); }
+    } else {
+      loadFeature(activeTab);
+    }
+  }
+
+  function selectTab(name) {
+    activeTab = name;
+    const searching = name === "search";
+    searchTab.setAttribute("aria-selected", searching ? "true" : "false");
+    q.hidden = !searching;
+    boostRow.hidden = !searching;
+    for (const button of tabs.querySelectorAll("[data-feature]")) {
+      button.setAttribute("aria-selected", button.dataset.feature === name ? "true" : "false");
+    }
+    paintActive();
+    refreshView();
+  }
+
+  function renderChips(feature) {
+    const key = feature.name === "people" ? "people"
+      : feature.name === "scene" ? "scene"
+      : feature.name === "capture" ? "capture" : "";
+    browseChips.replaceChildren();
+    if (!key) {
+      browseChips.hidden = true;
+      return;
+    }
+    const values = key === "capture"
+      ? GROUPS.capture.filter(item => item !== "none")
+      : GROUPS[key];
+    browseChips.hidden = false;
+    const all = document.createElement("button");
+    all.type = "button";
+    all.className = "chip";
+    all.textContent = "All";
+    const empty = key === "capture" ? state.captureAny : state[key].size === 0;
+    all.setAttribute("aria-pressed", empty ? "true" : "false");
+    all.addEventListener("click", () => {
+      if (key === "capture") {
+        state.captureAny = true;
+        state.capture = new Set();
+      } else {
+        state[key].clear();
+      }
+      paintControls();
+      refreshView();
+    });
+    browseChips.append(all);
+    for (const value of values) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "chip";
+      button.textContent = value;
+      button.setAttribute("aria-pressed", state[key].has(value) ? "true" : "false");
+      button.addEventListener("click", () => toggleGroup(key, value));
+      browseChips.append(button);
+    }
+  }
+
+  async function loadFeature(name) {
+    const mine = ++seq;
+    empty.hidden = true;
+    statusEl.textContent = "Loading…";
+    grid.replaceChildren();
+    const feature = featureMeta[name] || {};
+    renderChips(feature);
+    const params = filterParams(new URLSearchParams({k: "60"}));
+    try {
+      const response = await fetch(`/api/features/${encodeURIComponent(name)}?${params}`);
+      if (!response.ok) throw new Error(`Server returned ${response.status}`);
+      const body = await response.json();
+      if (mine !== seq || activeTab !== name) return;
+      const title = featureTitles[name] || body.title || name;
+      empty.hidden = true;
+      const shown = body.results.length.toLocaleString();
+      const scored = body.scored.toLocaleString();
+      const hidden = body.excluded ? ` · ${Number(body.excluded).toLocaleString()} hidden by filters` : "";
+      if (!body.scored) {
+        statusEl.textContent = `Nothing here yet. Index the library to fill in ${title}.${hidden}`;
+      } else if (body.sort === "asc") {
+        statusEl.textContent = `${shown} lowest of ${scored}${hidden}`;
+      } else if (body.score_type === "boolean" || body.score_type === "category") {
+        statusEl.textContent = `${shown} of ${scored}${hidden}`;
+      } else {
+        statusEl.textContent = `${shown} highest of ${scored}${hidden}`;
+      }
+      grid.replaceChildren(...body.results.map(p => tile(p, name)));
+    } catch (e) {
+      if (mine !== seq) return;
+      statusEl.textContent = `Couldn't load scores: ${e.message}`;
+    }
+  }
+
   async function run(text) {
     const mine = ++seq;
+    if (activeTab !== "search") return;
     if (!text.trim()) { grid.replaceChildren(); showStats(); return; }
     empty.hidden = true;
     statusEl.textContent = "Searching…";
+    const params = filterParams(new URLSearchParams({q: text}));
     try {
       let response;
       try {
-        response = await fetch(`/api/search?q=${encodeURIComponent(text)}`);
+        response = await fetch(`/api/search?${params}`);
       } catch (err) {
         throw new Error(`${err.message}. Check that server.py is running.`);
       }
@@ -262,22 +686,90 @@
       }
       const r = await response.json();
       if (mine !== seq) return;  // a newer search started
-      statusEl.textContent = `Best ${r.results.length} matches out of ${r.total.toLocaleString()} photos`;
+      const hidden = r.excluded ? ` · ${Number(r.excluded).toLocaleString()} hidden by filters` : "";
+      statusEl.textContent = `Best ${r.results.length} matches out of ${r.total.toLocaleString()} photos${hidden}`;
       grid.replaceChildren(...r.results.map(tile));
     } catch (e) {
       statusEl.textContent = `Search failed: ${e.message}`;
     }
   }
 
-  function tile(p) {
+  function snippet(text, n) {
+    const flat = (text || "").replace(/\s+/g, " ").trim();
+    if (flat.length <= n) return flat;
+    return flat.slice(0, n - 1).trimEnd() + "…";
+  }
+
+  function featureGot(p, name) {
+    if (name && p.features && p.features[name]) return p.features[name];
+    if (typeof p.feature_score === "number" || p.feature_category || p.feature_detail) {
+      return {
+        score: p.feature_score,
+        reason: p.feature_reason || "",
+        category: p.feature_category,
+        flag: p.feature_flag,
+        detail: p.feature_detail || {},
+      };
+    }
+    return null;
+  }
+
+  function badgeText(name, got) {
+    if (!got) return "";
+    const kind = (featureMeta[name] || {}).score_type;
+    if (kind === "number" && typeof got.score === "number") return Number(got.score).toFixed(1);
+    if (kind === "category") return got.category || "";
+    if (kind === "boolean") return got.flag ? (featureTitles[name] || "Yes") : "";
+    const detail = got.detail || {};
+    return [detail.count, detail.pose, detail.energy].filter(Boolean).join(" · ");
+  }
+
+  function featureLine(name, got) {
+    if (!got) return "";
+    const kind = (featureMeta[name] || {}).score_type;
+    if (kind === "number" && typeof got.score === "number") {
+      return `${Number(got.score).toFixed(1)}${got.reason ? " — " + got.reason : ""}`;
+    }
+    if (kind === "category") return got.category || "";
+    if (kind === "boolean") {
+      const yes = got.flag ? "Yes" : "No";
+      return got.reason ? `${yes} — ${got.reason}` : yes;
+    }
+    const detail = got.detail || {};
+    return [detail.count, detail.pose, detail.energy].filter(Boolean).join(" · ");
+  }
+
+  function tile(p, featureName) {
+    const caption = (p.description || "").trim();
+    const got = featureName ? featureGot(p, featureName) : null;
+    const hover = (got && (got.reason || badgeText(featureName, got))) || caption;
     const b = document.createElement("button");
     b.className = "tile";
-    b.setAttribute("aria-label", `Open photo from ${fmtDate(p.date)}`);
+    const when = fmtDate(p.date);
+    b.setAttribute(
+      "aria-label",
+      hover ? `Open photo from ${when}. ${snippet(hover, 160)}` : `Open photo from ${when}`
+    );
     const img = document.createElement("img");
     img.src = `/thumbs/${p.uuid}.jpg`;
     img.loading = "lazy";
-    img.alt = p.labels.length ? p.labels.slice(0, 4).join(", ") : "";
+    img.alt = hover
+      ? snippet(hover, 200)
+      : (p.labels.length ? p.labels.slice(0, 4).join(", ") : "");
     b.append(img);
+    const badgeLabel = featureName ? badgeText(featureName, got) : "";
+    if (badgeLabel) {
+      const badge = document.createElement("span");
+      badge.className = "badge";
+      badge.textContent = badgeLabel;
+      b.append(badge);
+    }
+    if (hover) {
+      const cap = document.createElement("span");
+      cap.className = "cap";
+      cap.textContent = snippet(hover, 180);
+      b.append(cap);
+    }
     b.addEventListener("click", () => openViewer(p));
     return b;
   }
@@ -285,7 +777,10 @@
   function openViewer(p) {
     const thumb = `/thumbs/${p.uuid}.jpg`;
     const full = `/api/image/${p.uuid}`;
-    viewerImg.alt = p.labels.length ? p.labels.slice(0, 4).join(", ") : `Photo from ${fmtDate(p.date)}`;
+    const caption = (p.description || "").trim();
+    viewerImg.alt = caption || (p.labels.length ? p.labels.slice(0, 4).join(", ") : `Photo from ${fmtDate(p.date)}`);
+    viewerCaption.hidden = !caption;
+    viewerCaption.textContent = caption;
     viewerImg.dataset.uuid = p.uuid;
     viewerImg.src = thumb;
     const pre = new Image();
@@ -303,17 +798,67 @@
       viewerMeta.append(span);
     };
     add("Taken", fmtDate(p.date));
+    if (p.place) add("Place", p.place);
+    if (Array.isArray(p.persons) && p.persons.length) add("People", p.persons.join(", "));
     if (p.labels.length) add("Apple labels", p.labels.join(", "));
-    add("Match", p.score.toFixed(3));
+    const shown = new Set();
+    const addFeature = (name, got) => {
+      if (!got || shown.has(name)) return;
+      const line = featureLine(name, got);
+      if (!line) return;
+      shown.add(name);
+      add(featureTitles[name] || name, line);
+    };
+    if (p.features) {
+      for (const [name, got] of Object.entries(p.features)) addFeature(name, got);
+    }
+    if (typeof p.similarity === "number") add("Similarity", p.similarity.toFixed(3));
     viewer.showModal();
   }
 
+  searchTab.addEventListener("click", () => selectTab("search"));
+  wallpaperOnly.addEventListener("change", () => {
+    state.wallpaper = wallpaperOnly.checked;
+    paintControls();
+    refreshView();
+  });
+
+  async function loadFeatureTabs() {
+    try {
+      const response = await fetch("/api/features");
+      if (!response.ok) return;
+      const body = await response.json();
+      for (const feature of body.features || []) {
+        featureTitles[feature.name] = feature.label || feature.title;
+        featureMeta[feature.name] = feature;
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "tab";
+        button.role = "tab";
+        button.dataset.feature = feature.name;
+        button.setAttribute("aria-selected", "false");
+        button.textContent = feature.title;
+        button.addEventListener("click", () => selectTab(feature.name));
+        tabs.append(button);
+      }
+      if (!(body.features || []).some(feature => feature.name === "aesthetic")) {
+        tools.hidden = true;
+      }
+      if (activeTab !== "search") selectTab(activeTab);
+      else if (q.value.trim()) refreshView();
+    } catch (err) { /* search still works without the feature tabs */ }
+  }
+
   viewer.addEventListener("click", e => { if (e.target === viewer) viewer.close(); });
-  q.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(() => run(q.value), 250); });
-  q.addEventListener("keydown", e => { if (e.key === "Enter") { clearTimeout(timer); run(q.value); } });
-  document.querySelectorAll(".hint").forEach(h => h.addEventListener("click", () => { q.value = h.textContent; run(q.value); }));
+  q.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(refreshView, 250); });
+  q.addEventListener("keydown", e => { if (e.key === "Enter") { clearTimeout(timer); refreshView(); } });
+  document.querySelectorAll(".hint").forEach(h => h.addEventListener("click", () => { q.value = h.textContent; refreshView(); }));
+  buildControls();
+  readUrl();
+  paintControls();
   showStats();
   watchIndex();
+  loadFeatureTabs();
 </script>
 </body>
 </html>

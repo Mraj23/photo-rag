@@ -11,9 +11,11 @@ pillow_heif.register_heif_opener()  # lets Pillow open iPhone HEIC files
 OLLAMA_URL = "http://127.0.0.1:11434/api/embed"
 MODEL = "embeddinggemma-2:440m"
 DIM = 768                      # 512 or 256 also work (Matryoshka); changing it re-embeds
-MODEL_ID = f"ollama:{MODEL}:{DIM}"
+# `doc1` is the document-prefix generation. Bump it if DOCUMENT_PREFIX changes
+# so rows embedded with the previous prefix are rewritten.
+MODEL_ID = f"ollama:{MODEL}:{DIM}:doc1"
 QUERY_PREFIX = "task: search result | query: "
-SEND_PX = 768                  # longest side of the JPEG sent to Ollama
+DOCUMENT_PREFIX = "title: none | text: "
 
 
 def load_image(path: str) -> Image.Image:
@@ -25,11 +27,11 @@ def load_image(path: str) -> Image.Image:
     return rgb
 
 
-def _jpeg_b64(im: Image.Image) -> str:
+def jpeg_base64(im: Image.Image, max_px: int, quality: int = 90) -> str:
     im = im.copy()
-    im.thumbnail((SEND_PX, SEND_PX))
+    im.thumbnail((max_px, max_px))
     buf = io.BytesIO()
-    im.save(buf, "JPEG", quality=90)
+    im.save(buf, "JPEG", quality=quality)
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
@@ -62,8 +64,9 @@ class Embedder:
         vecs = np.asarray(r.json()["embeddings"], dtype=np.float32)
         return _normalize(vecs)
 
-    def images(self, pil_images: list[Image.Image]) -> np.ndarray:
-        return self._embed([{"image": _jpeg_b64(im)} for im in pil_images])
+    def documents(self, texts: list[str]) -> np.ndarray:
+        """Embed caption documents. Same vector space as `text`, different prefix."""
+        return self._embed([DOCUMENT_PREFIX + text for text in texts])
 
     def text(self, query: str) -> np.ndarray:
         return self._embed([QUERY_PREFIX + query])[0]

@@ -1,12 +1,9 @@
-import base64
-import io
-
 import numpy as np
 import pytest
 import requests
 from PIL import Image
 
-from embedder import DIM, QUERY_PREFIX, SEND_PX, Embedder, load_image
+from embedder import DIM, DOCUMENT_PREFIX, QUERY_PREFIX, Embedder, load_image
 from tests.conftest import FakeResponse, raw_vector
 
 
@@ -26,19 +23,11 @@ def test_text_prefix_and_request_shape(ollama):
     assert abs(float(np.linalg.norm(vec)) - 1.0) < 1e-5
 
 
-def test_images_have_no_prefix_and_are_shrunk(ollama):
+def test_documents_use_the_document_prefix(ollama):
     embedder = Embedder()
-    image = Image.new("RGB", (2000, 1000), (12, 80, 200))
-    vecs = embedder.images([image])
-
-    sent = ollama[-1]["json"]["input"]
-    assert len(sent) == 1
-    assert set(sent[0]) == {"image"}
-    assert QUERY_PREFIX not in sent[0]["image"]
-    decoded = Image.open(io.BytesIO(base64.b64decode(sent[0]["image"])))
-    assert decoded.format == "JPEG"
-    assert max(decoded.size) == SEND_PX
-    assert decoded.size == (768, 384)
+    vecs = embedder.documents(["a red boat at dusk"])
+    assert ollama[-1]["json"]["input"] == [DOCUMENT_PREFIX + "a red boat at dusk"]
+    assert not ollama[-1]["json"]["input"][0].startswith(QUERY_PREFIX)
     assert vecs.shape == (1, DIM)
     assert abs(float(np.linalg.norm(vecs[0])) - 1.0) < 1e-5
 
@@ -55,7 +44,7 @@ def test_vectors_are_renormalized(monkeypatch):
 
     monkeypatch.setattr(requests.Session, "post", post)
     embedder = Embedder()
-    out = embedder.images([Image.new("RGB", (8, 8), "red"), Image.new("RGB", (8, 8), "blue")])
+    out = embedder.documents(["red", "blue"])
     assert out.shape == (2, DIM)
     np.testing.assert_allclose(out[0, 0], 1.0, atol=1e-5)
     np.testing.assert_allclose(np.linalg.norm(out, axis=1), [1.0, 1.0], atol=1e-5)

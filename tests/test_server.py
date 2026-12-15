@@ -5,6 +5,7 @@ from PIL import Image
 
 import db
 from embedder import DIM, QUERY_PREFIX
+from search import RRF_K
 from tests.conftest import write_jpeg
 
 
@@ -14,14 +15,33 @@ def _unit(axis, value=1.0):
     return vec
 
 
-def _insert(uuid, vec, *, path="/tmp/does-not-matter", date="2024-06-01T15:30:00+00:00", labels="[]"):
+def _insert(
+    uuid,
+    vec,
+    *,
+    path="/tmp/does-not-matter",
+    date="2024-06-01T15:30:00+00:00",
+    labels="[]",
+    description=None,
+    document=None,
+    place=None,
+    persons="[]",
+):
     conn = db.connect()
     try:
         conn.execute(
-            "INSERT OR REPLACE INTO photos VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            """INSERT OR REPLACE INTO photos (
+                uuid, path, is_derivative, date_taken, date_modified, lat, lon, labels,
+                model, embedding, indexed_at, description, place, persons, document
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (uuid, path, 0, date, date, None, None, labels, "test-model",
-             np.asarray(vec, dtype=np.float32).tobytes(), date),
+             np.asarray(vec, dtype=np.float32).tobytes(), date,
+             description, place, persons, document),
         )
+        if document:
+            db.upsert_fts(conn, uuid, document)
+        else:
+            db.delete_fts(conn, uuid)
         conn.commit()
     finally:
         conn.close()
@@ -39,9 +59,10 @@ def test_empty_index_returns_no_results(client):
     assert status["finished_at"] is None
     assert status["summary"] is None
     assert status["error"] is None
+    assert status["progress"] is None
     response = client.get("/api/search", params={"q": "kids at the beach"})
     assert response.status_code == 200
-    assert response.json() == {"total": 0, "results": []}
+    assert response.json() == {"total": 0, "excluded": 0, "results": []}
     assert server._embedder is None
 
 
@@ -75,14 +96,59 @@ def test_search_ranks_by_cosine_and_stats(client, monkeypatch):
     body = response.json()
     assert body["total"] == 3
     assert [hit["uuid"] for hit in body["results"]] == ["a", "c", "b"]
-    assert [hit["score"] for hit in body["results"]] == [1.0, 0.6, 0.0]
+    assert [hit["similarity"] for hit in body["results"]] == [1.0, 0.6, 0.0]
+    assert [hit["score"] for hit in body["results"]] == [
+        round(1 / (RRF_K + 1), 4),
+        round(1 / (RRF_K + 2), 4),
+        round(1 / (RRF_K + 3), 4),
+    ]
     assert body["results"][0]["labels"] == ["Beach"]
     assert body["results"][0]["date"] == "2024-01-02T00:00:00+00:00"
+    assert body["results"][0]["description"] is None
+    assert body["results"][0]["persons"] == []
     assert "path" not in body["results"][0]
 
     top = client.get("/api/search", params={"q": "beach", "k": 1})
     assert [hit["uuid"] for hit in top.json()["results"]] == ["a"]
     assert top.json()["total"] == 3
+
+
+def test_keyword_match_promotes_a_weaker_caption(client, monkeypatch):
+    import server
+    from search import KEYWORD_WEIGHT
+
+    _insert("a", _unit(0), description="a snowy mountain and pine trees",
+            document="a snowy mountain and pine trees")
+    beach = np.zeros(DIM, dtype=np.float32)
+    beach[0] = np.float32(0.2)
+    beach[1] = np.float32(np.sqrt(1 - 0.04))
+    _insert(
+        "b", beach,
+        description="kids playing at the beach",
+        document="kids playing at the beach",
+        place="Carmel",
+        persons='["Sam"]',
+    )
+    _insert("c", _unit(2), description="an office desk", document="an office desk")
+    db.VERSION_FILE.write_text("v1")
+
+    class Stub:
+        def text(self, query):
+            assert query == "beach"
+            return _unit(0)
+
+    monkeypatch.setattr(server, "get_embedder", lambda: Stub())
+    body = client.get("/api/search", params={"q": "beach"}).json()
+    assert [hit["uuid"] for hit in body["results"]] == ["b", "a", "c"]
+    assert body["results"][0]["description"] == "kids playing at the beach"
+    assert body["results"][0]["place"] == "Carmel"
+    assert body["results"][0]["persons"] == ["Sam"]
+    assert body["results"][0]["similarity"] == 0.2
+    expected = 1 / (RRF_K + 2) + KEYWORD_WEIGHT / (RRF_K + 1)
+    assert body["results"][0]["score"] == round(expected, 4)
+    # The best semantic match is still ahead of a photo the keywords miss.
+    assert body["results"][1]["uuid"] == "a"
+    assert body["results"][1]["similarity"] == 1.0
 
 
 def test_search_reports_ollama_outage(client, monkeypatch):
@@ -153,7 +219,10 @@ def test_stats_and_search_work_during_a_write(client, monkeypatch):
     writer = db.connect()
     try:
         writer.execute(
-            "INSERT INTO photos VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            """INSERT INTO photos (
+                uuid, path, is_derivative, date_taken, date_modified, lat, lon, labels,
+                model, embedding, indexed_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
             ("b", "/tmp/b.jpg", 0, None, "2024-01-01T00:00:00+00:00", None, None,
              "[]", "test-model", _unit(1).tobytes(), "2024-01-01T00:00:00+00:00"),
         )
@@ -232,6 +301,15 @@ def test_static_and_thumbs_mounts(client):
     assert 'id="indexBtn"' in page.text
     assert "Index now" in page.text
     assert "/api/index" in page.text
+    assert 'id="viewerCaption"' in page.text
+    assert "p.description" in page.text
+    assert 'id="tabs"' in page.text
+    assert "min_aesthetic" in page.text
+    assert "boost_aesthetic" in page.text
+    assert 'id="wallpaperOnly"' in page.text
+    assert "Prefer sharp" in page.text
+    assert 'id="chips"' in page.text
+    assert "/api/features" in page.text
 
 
 def _wait_index(client, timeout=10):
@@ -264,7 +342,8 @@ def test_post_index_embeds_and_records_summary(client, ollama, library, tmp_path
     assert done["album"] == "Favorites"
     assert done["started_at"] and done["finished_at"]
     assert done["error"] is None
-    assert "1 embedded" in done["summary"]
+    assert "1 captioned" in done["summary"]
+    assert "0 re-embedded" in done["summary"]
     assert "0 failed" in done["summary"]
     assert client.get("/api/stats").json()["total"] == 1
     assert client.get("/api/stats").json()["index"]["state"] == "succeeded"
@@ -274,7 +353,7 @@ def test_post_index_embeds_and_records_summary(client, ollama, library, tmp_path
     assert again.status_code == 202
     done = _wait_index(client)
     assert done["album"] == "Favorites"
-    assert "0 embedded" in done["summary"]
+    assert "0 captioned" in done["summary"]
     assert client.get("/api/stats").json()["total"] == 1
 
     full = client.post("/api/index")
@@ -282,7 +361,7 @@ def test_post_index_embeds_and_records_summary(client, ollama, library, tmp_path
     done = _wait_index(client)
     assert done["state"] == "succeeded"
     assert done["album"] is None
-    assert "1 embedded" in done["summary"]
+    assert "1 captioned" in done["summary"]
     assert client.get("/api/stats").json()["total"] == 2
 
 
@@ -313,13 +392,16 @@ def test_post_index_rejects_overlapping_runs(client, monkeypatch):
     started = threading.Event()
     release = threading.Event()
 
-    def block(argv=None):
+    def block(argv=None, on_progress=None):
+        on_progress(1, 4, "abc", 2.5)
         started.set()
         assert release.wait(5)
         return {
             "busy": False,
             "seen": 2,
-            "embedded": 2,
+            "captioned": 2,
+            "reembedded": 0,
+            "scored": 0,
             "failed": 0,
             "removed": 0,
             "unavailable": 0,
@@ -335,6 +417,10 @@ def test_post_index_rejects_overlapping_runs(client, monkeypatch):
         assert body["started_at"]
         assert body["finished_at"] is None
         assert started.wait(5)
+        running = client.get("/api/index/status").json()
+        assert running["progress"] == {
+            "done": 1, "total": 4, "uuid": "abc", "seconds": 2.5,
+        }
 
         second = client.post("/api/index")
         assert second.status_code == 409
@@ -350,7 +436,8 @@ def test_post_index_rejects_overlapping_runs(client, monkeypatch):
     assert done["state"] == "succeeded"
     assert done["finished_at"]
     assert done["error"] is None
-    assert "2 embedded" in done["summary"]
+    assert "2 captioned" in done["summary"]
+    assert done["progress"] is None
 
 
 def test_post_index_rejects_lock_held_by_cli(client, tmp_path):
@@ -424,3 +511,132 @@ def test_image_falls_back_to_cached_thumbnail(client, ollama, library, tmp_path)
     (db.THUMB_DIR / "cloud.jpg").unlink()
     gone = client.get("/api/image/cloud")
     assert gone.status_code == 404
+
+
+def test_feature_browse_sorts_by_score(client):
+    listed = client.get("/api/features")
+    assert listed.status_code == 200
+    aesthetic = listed.json()["features"][0]
+    assert aesthetic["name"] == "aesthetic"
+    assert aesthetic["title"] == "Most aesthetic"
+    assert aesthetic["score_type"] == "number"
+
+    _insert("low", _unit(0), description="flat daylight", document="a desk")
+    _insert("high", _unit(1), description="warm window light", document="a portrait")
+    _insert("unscored", _unit(2), description="not judged", document="a cat")
+    conn = db.connect()
+    try:
+        db.upsert_feature(conn, "low", "aesthetic", "test", score=3, reason="Flat light and a crowded frame.")
+        db.upsert_feature(conn, "high", "aesthetic", "test", score=9, reason="Strong light and a simple subject.")
+        conn.commit()
+    finally:
+        conn.close()
+    db.VERSION_FILE.write_text("v-features")
+
+    body = client.get("/api/features/aesthetic").json()
+    assert body["title"] == "Most aesthetic"
+    assert body["scored"] == 2
+    assert body["total"] == 3
+    assert [hit["uuid"] for hit in body["results"]] == ["high", "low"]
+    assert body["results"][0]["feature_score"] == 9
+    assert body["results"][0]["feature_reason"] == "Strong light and a simple subject."
+    assert body["results"][0]["description"] == "warm window light"
+    assert client.get("/api/features/nope").status_code == 404
+
+
+def test_min_aesthetic_filters_before_ranking(client, monkeypatch):
+    import server
+
+    _insert("plain", _unit(0), description="a snapshot", document="a snapshot of a street")
+    _insert("print", _unit(1), description="a careful portrait", document="a careful portrait")
+    conn = db.connect()
+    try:
+        db.upsert_feature(conn, "plain", "aesthetic", "test", score=2, reason="Harsh flash.")
+        db.upsert_feature(conn, "print", "aesthetic", "test", score=9, reason="Soft light.")
+        conn.commit()
+    finally:
+        conn.close()
+    db.VERSION_FILE.write_text("v-filter")
+
+    class Stub:
+        def text(self, query):
+            return _unit(0)
+
+    monkeypatch.setattr(server, "get_embedder", lambda: Stub())
+    # Without the filter the street snapshot wins on cosine.
+    open_search = client.get("/api/search", params={"q": "street"}).json()
+    assert [hit["uuid"] for hit in open_search["results"]] == ["plain", "print"]
+    assert open_search["results"][0]["features"]["aesthetic"]["score"] == 2
+
+    filtered = client.get("/api/search", params={"q": "street", "min_aesthetic": 8}).json()
+    assert filtered["total"] == 1
+    assert filtered["excluded"] == 1
+    assert [hit["uuid"] for hit in filtered["results"]] == ["print"]
+
+    none = client.get("/api/search", params={"q": "street", "min_aesthetic": 10})
+    assert none.status_code == 200
+    assert none.json()["results"] == []
+    assert client.get("/api/search", params={"q": "street", "min_aesthetic": 0}).status_code == 422
+    assert client.get("/api/search", params={"q": "street", "min_aesthetic": 11}).status_code == 422
+
+
+def test_search_hides_screenshots_unless_asked(client, monkeypatch):
+    import server
+
+    _insert("photo", _unit(0), description="a beach", document="a beach")
+    _insert("shot", _unit(1), description="a settings screen", document="wifi password on screen")
+    conn = db.connect()
+    try:
+        db.upsert_feature(
+            conn, "photo", "capture", "test", category="none", flag=0,
+            detail='{"category": "none"}',
+        )
+        db.upsert_feature(
+            conn, "shot", "capture", "test", category="screenshot", flag=1,
+            detail='{"category": "screenshot"}',
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    db.VERSION_FILE.write_text("v-capture")
+
+    class Stub:
+        def text(self, query):
+            return _unit(0)
+
+    monkeypatch.setattr(server, "get_embedder", lambda: Stub())
+    hidden = client.get("/api/search", params={"q": "screen"}).json()
+    assert [hit["uuid"] for hit in hidden["results"]] == ["photo"]
+    shown = client.get("/api/search", params={"q": "screen", "capture": "any"}).json()
+    assert {hit["uuid"] for hit in shown["results"]} == {"photo", "shot"}
+    only = client.get("/api/search", params={"q": "screen", "capture": "none"}).json()
+    assert [hit["uuid"] for hit in only["results"]] == ["photo"]
+    assert only["excluded"] == 1
+
+
+def test_technical_tab_is_lowest_first_and_scene_chips_filter(client):
+    _insert("soft", _unit(0), description="blurry", document="blurry trees")
+    _insert("sharp", _unit(1), description="crisp", document="crisp trees")
+    _insert("meal", _unit(2), description="dinner", document="dinner")
+    conn = db.connect()
+    try:
+        db.upsert_feature(conn, "soft", "technical", "test", score=2, reason="Blurry.", detail="{}")
+        db.upsert_feature(conn, "sharp", "technical", "test", score=9, reason="Sharp.", detail="{}")
+        db.upsert_feature(
+            conn, "meal", "scene", "test", category="food", detail='{"category": "food"}',
+        )
+        db.upsert_feature(
+            conn, "soft", "scene", "test", category="nature", detail='{"category": "nature"}',
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    db.VERSION_FILE.write_text("v-tabs")
+
+    technical = client.get("/api/features/technical").json()
+    assert technical["sort"] == "asc"
+    assert [hit["uuid"] for hit in technical["results"]] == ["soft", "sharp"]
+    nature = client.get("/api/features/scene", params={"category": "nature"}).json()
+    assert [hit["uuid"] for hit in nature["results"]] == ["soft"]
+    food = client.get("/api/features/scene", params={"category": "food"}).json()
+    assert [hit["uuid"] for hit in food["results"]] == ["meal"]

@@ -1,57 +1,245 @@
 # Photo search
 
-Search an Apple Photos library with plain text. The app runs entirely on your Mac. It embeds every photo with EmbeddingGemma 2, served locally by Ollama, stores the vectors in SQLite, and serves a search page on localhost. A query such as "kids at the beach" or "snowy mountains at sunset" is embedded in the same vector space as the photos and matched by cosine similarity.
+Search an Apple Photos library with plain text. The app runs entirely on your Mac. While indexing, a local Gemma vision model writes a description of each photo. EmbeddingGemma embeds that description, SQLite stores the vector and the text, and a search page on localhost matches a query against those vectors. A keyword index over the same text boosts exact names, places, and words that appear in the picture.
 
-Version 1 is an indexer, a database, a search server, and a single-file frontend. It does not caption photos, run OCR, search faces, index video, mix in keyword ranking, or ship a native app. Those are sketched at the end.
+The page has a search box and a tab for each feature. **Search** matches the caption. Screenshots, receipts, documents, whiteboards, and memes are hidden until you turn on **Show screenshots and documents**. **Most aesthetic**, **Keepers**, and **Technical** browse numeric scores (technical quality is lowest first, so the duds are at the top). **Scenes** and **People & vibe** browse with category chips. **Screenshots & docs** lists the flagged captures. **Wallpapers** is a derived list: high aesthetic score, high technical score, and no people.
 
-The size target is 10k to 50k photos. At that size a brute-force scan of one numpy matrix is a few milliseconds, so there is no vector index. The database is about 3 KB per photo (768 floats). Thumbnails are about 40 KB each.
+The size target is 10k to 50k photos. At that size a brute-force scan of one numpy matrix is a few milliseconds, so there is no vector index. The database is about 3 KB per photo for the vector, plus the caption and one small feature row. Thumbnails are about 40 KB each.
 
 ## Architecture
 
 ```
- Photos.photoslibrary ──(osxphotos, read-only)──▶ index.py ──▶ photosearch.db  (vectors + metadata)
-                                                     ▲       └▶ thumbs/<uuid>.jpg
-                    Ollama (localhost:11434) ◀───────┤ └ touches index.version when done
-                    embeddinggemma-2         ◀───┐                     │
- browser ◀── static/index.html ◀── server.py ──┘◀── reloads vectors when index.version changes
+ Photos.photoslibrary ──(osxphotos, read-only)──▶ index.py ──▶ photosearch.db
+                                                     │            photos (caption vector + metadata)
+                    Ollama (127.0.0.1:11434) ◀───────┤            photo_features (aesthetic score)
+                    gemma3:4b          one JSON call: caption + features            photos_fts (keyword index)
+                    embeddinggemma-2   text vectors               thumbs/<uuid>.jpg
+ browser ◀── static/index.html ◀── server.py ◀── reloads when index.version changes
                                       │
                                       └── POST /api/index runs index.py in the background
 ```
 
-Ollama runs the model for both the indexer and the search server. Neither loads model weights, so the virtualenv stays small and there is no PyTorch install.
+Ollama runs both models. This process never loads weights, so the virtualenv stays small and there is no PyTorch install. Every Ollama URL is `http://127.0.0.1:11434`.
 
-`python index.py` is its own process. **Index now** runs that same indexer on a background thread inside the server. Either way the two sides share nothing except the data directory, and a run does not block search. The server picks up new photos on the next query after a run finishes and updates `index.version`.
+`python index.py` is its own process. **Index now** runs that same indexer on a background thread inside the server. Caption and score requests are HTTP calls on that thread, so search keeps answering while a run is in progress. Each photo is committed on its own. Every 10 committed photos, and again at the end of the run, the indexer updates `index.version`. The next search or feature browse reloads from that.
 
 ```
-db.py            paths, schema, connection helper
-embedder.py      Ollama /api/embed client (shared by the indexer and the server)
+db.py            paths, schema, migration, FTS and feature rows
+embedder.py      Ollama /api/embed for caption text and queries
+captioner.py     Ollama /api/chat for captions and feature scores
+features.py      feature registry and JSON score parser
 index.py         incremental indexer (CLI and the server's background job)
-server.py        FastAPI search API, on-demand indexing, and static files
+search.py        cosine similarity plus FTS5 reciprocal rank fusion
+server.py        FastAPI search API, feature browse, on-demand indexing
 static/index.html
 ```
 
 Data lives outside the repo, in `~/Library/Application Support/PhotoSearch/`: `photosearch.db`, `thumbs/`, `index.version`, and `index.lock`.
 
-The primary key is the Photos UUID, which stays stable across edits, renames, and album moves. `date_modified` is what the indexer compares to decide whether to re-embed. `model` records which embedding produced the vector, so a later model swap re-embeds without wiping the database.
+The primary key is the Photos UUID, which stays stable across edits, renames, and album moves. `date_modified` decides whether the picture itself changed. `model` is the embedding that produced the vector. `caption_model` is the vision model and caption-prompt version (`gemma3:4b@1`). Each feature row has its own model id (`gemma3:4b#aesthetic@1`), so a new prompt re-scores without re-captioning, and a new caption prompt re-captions without re-scoring.
+
+## What gets embedded
+
+For each photo the vision model writes a caption. The indexer then appends metadata the model never sees, so a place name or a face label cannot be invented by the caption:
+
+- date, as `4 August 2023`
+- place name already stored by Photos (`photo.place`), not a geocoder this app calls
+- album names
+- people names from Photos face labels
+- the photo's title, notes, and keywords
+- Apple's labels
+
+That whole text is the document. It is embedded with the EmbeddingGemma document prefix `title: none | text: `. A query is embedded with `task: search result | query: `. Both prefixes are what EmbeddingGemma was trained with, and Ollama sends text verbatim. The stored vector is the document vector, L2-normalized, 768 floats. `MODEL_ID` ends in `doc1`; bump that suffix if the document prefix changes so existing rows are re-embedded.
+
+The caption prompt, in `captioner.CAPTION_PROMPT`, is:
+
+```
+Describe this photo so it can be found later by someone searching a personal photo library.
+
+Write 2 to 4 sentences of plain prose covering:
+- the main subjects, and how many people are visible (use a word such as "none", "one", or "three"; do not guess anyone's name)
+- what the people or animals are doing
+- the setting and the notable objects
+- any text that is clearly readable, quoted exactly
+- the time of day and the mood, when the picture shows them
+
+Describe only what is visible. Do not add a title, a list, or a preamble.
+```
+
+Images sent to the vision model are JPEGs with the long side at 896px, which is gemma3's vision-encoder size. EXIF rotation is applied first. Ollama cannot decode HEIC, so Pillow (with `pillow-heif`) opens the file.
+
+## How a search is ranked
+
+The order is weighted reciprocal rank fusion of two lists. The main list is cosine similarity between the query and each caption document. The second list is an SQLite FTS5 search over the same document (porter tokenizer), which catches exact names, places, album titles, and words written in the photo. The keyword list is weighted at 0.35 against 1.0 for the caption list, with the usual fusion constant of 60. An exact word can move a photo up by a couple of dozen places, and a top keyword hit that the embedding ranked poorly can still reach the first page. A clearly better description stays ahead of a loose keyword match.
+
+Image vectors are not mixed in. Direct image embeddings from this model were the weak results this pipeline replaces, and text-to-image cosine sits on a lower scale than caption cosine, so a blend would need a calibration set we do not have. The vision model already looks at the picture when it writes the caption.
+
+The number in the viewer is the caption cosine (`similarity`). Result order also reflects keyword matches and any feature boosts, so a row can sit above one with a higher cosine. `score` in the JSON is the value used for ordering: the fusion score, then the boost below.
+
+### Filters
+
+Hard filters run before the fusion. A photo that is missing the feature a filter asks about is excluded, and the response's `excluded` count is how many photos that removed. `total` is the number that remain.
+
+| Param | Meaning |
+|---|---|
+| `min_aesthetic`, `min_technical`, `min_keeper` | Minimum score, 1–10 |
+| `scene` | Scene category. Repeat the param to allow more than one |
+| `people` | People count: `none`, `solo`, `couple`, `group`. Repeatable |
+| `pose` | `candid`, `posed`, `mixed`, `none`. Repeatable |
+| `energy` | `calm`, `lively`, `intense`. Repeatable |
+| `capture` | Capture category. Repeatable. This is the screenshot toggle, generalized |
+| `capture=any` | Do not hide screenshots and documents |
+| `wallpaper=true` | Only wallpaper-worthy photos |
+
+With no `capture` param, known screenshots, receipts, documents, whiteboards, and memes are hidden, and a photo that has not been classified yet stays searchable. Choosing categories (`capture=none`, or `capture=none&capture=screenshot`) is a hard filter: a photo with no capture label is excluded and counted.
+
+The same params apply to `GET /api/features/{name}`, so a feature tab can narrow with the same controls. Boosts are search-only.
+
+The page writes these onto the query string, so a search can be reloaded or shared. Active filters are chips; removing a chip clears that param.
+
+### Boosts
+
+After fusion, three optional weights rescale the score. Each is `0` to `1` (`boost_aesthetic`, `boost_technical` for "prefer sharp", `boost_keeper`). `0` is omitted and changes nothing.
+
+A numeric score is normalized across that feature's 1–10 scale:
+
+```
+norm = (score - 1) / 9
+```
+
+The blended score is:
+
+```
+final = fused * (1 + boost_aesthetic * norm(aesthetic) + boost_technical * norm(technical) + boost_keeper * norm(keeper))
+```
+
+`fused` is the reciprocal-rank score from the caption and keyword lists. A missing feature adds nothing to the sum and does not remove the photo. A strong boost (`1`) at a 10 can double a photo's fusion score; a 1 on the same feature adds nothing extra because its norm is 0. The results are sorted by `final`.
+
+## One vision call
+
+A 35k library cannot afford a separate model call per feature. Captioning plus six judgments would be on the order of 200k image requests. The indexer sends **one** JSON request per photo and asks only for the fields that are missing or stale.
+
+That holds quality because each field is validated on its own. A bad score or an unknown category is dropped and the rest of the object is kept. The next run asks again for the missing names only, and does not rewrite the caption or the fields that are already current. Adding a feature later is a new registry entry: photos that already have a caption get one short request for that field.
+
+Wallpaper is not in the request. It is computed from the aesthetic score, the technical score, and the people count.
+
+The request starts with `features.VISION_PREAMBLE` and then the caption prompt and each due feature prompt, verbatim:
+
+```
+Look at this photo and reply with one JSON object and nothing else. No markdown.
+```
+
+The caption prompt is `captioner.CAPTION_PROMPT`:
+
+```
+Describe this photo so it can be found later by someone searching a personal photo library.
+
+Write 2 to 4 sentences of plain prose covering:
+- the main subjects, and how many people are visible (use a word such as "none", "one", or "three"; do not guess anyone's name)
+- what the people or animals are doing
+- the setting and the notable objects
+- any text that is clearly readable, quoted exactly
+- the time of day and the mood, when the picture shows them
+
+Describe only what is visible. Do not add a title, a list, or a preamble.
+```
+
+`features.AESTHETIC_PROMPT`:
+
+```
+How aesthetically pleasing is this photo?
+
+Judge the composition, the lighting, the color, and the subject. Do not judge who the people are, and do not invent a story.
+
+The aesthetic value is an object. score is a number from 1 to 10. 1 is a poor snapshot and 10 is a photograph you would print. reason is one sentence explaining the score.
+```
+
+`features.TECHNICAL_PROMPT`:
+
+```
+How good is the technical quality of this photo?
+
+Judge blur, exposure, and noise. Ignore whether the moment is interesting and ignore who the people are.
+
+The technical value is an object. score is a number from 1 to 10. 1 is unusably blurry, badly exposed, or very noisy. 10 is sharp, well exposed, and clean. reason is one sentence naming the main technical fault or strength.
+```
+
+`features.KEEPER_PROMPT`:
+
+```
+Is this a meaningful moment worth revisiting, or a utilitarian shot?
+
+A keeper is a moment a person would want to see again: an event, a face they love, a place that mattered. A utilitarian shot is a receipt, a parking spot, a whiteboard, a screenshot, or something kept only to remember a fact.
+
+The keeper value is an object. score is a number from 1 to 10. 1 is purely utilitarian. 10 is a moment worth revisiting. reason is one sentence.
+```
+
+`features.CAPTURE_PROMPT`:
+
+```
+What kind of captured information is this, if it is not an ordinary photograph?
+
+The capture value is an object. category is one of: screenshot, receipt, document, whiteboard, meme, none.
+Use none for ordinary photographs of people, places, food, and events.
+Use screenshot for a photo of a screen or a screen grab. Use receipt for a receipt or ticket. Use document for a page of text or a form. Use whiteboard for a whiteboard or handwritten notes on a board. Use meme for an image whose point is a joke or overlay text.
+```
+
+`features.PEOPLE_PROMPT`:
+
+```
+Who is in the photo, and what is the mood?
+
+The people value is an object.
+count is one of: none, solo, couple, group. couple means two people. group means three or more.
+pose is one of: candid, posed, mixed, none. Use none when count is none. posed means they are arranged for the camera. candid means they are not.
+energy is one of: calm, lively, intense.
+```
+
+`features.SCENE_PROMPT`:
+
+```
+What kind of scene is this?
+
+The scene value is an object. category is one of: food, nature, city, travel, pets, events, other.
+Pick the single best fit. Use pets when an animal is the subject. Use events for parties, ceremonies, and games. Use other when none of the rest fits.
+```
+
+`features.WALLPAPER_RULE` is not sent to the model:
+
+```
+Derived, no vision prompt. A photo is wallpaper-worthy when its aesthetic score is at least 8, its technical score is at least 7, and the people count is none.
+```
+
+Replies are parsed as JSON. Markdown fences, a sentence before the object, a string score, and the keys `rating` and `explanation` are accepted. Numeric scores outside 1–10 are clamped. Categories are matched case-insensitively against the registry. A field that does not parse is skipped; the caption and the other fields are kept.
+
+Each feature is a row in `photo_features` (`uuid`, `name`, `score`, `reason`, `category`, `flag`, `detail`, `model`). `score_type` on the registry is `number`, `category`, `boolean`, or `record`. `detail` holds the JSON payload. A new feature does not need a new column.
+
+`GET /api/features` lists the registry. `GET /api/features/{name}` browses it. Numeric tabs sort by `sort` (`desc` for aesthetic and keepers, `asc` for technical). Category tabs take `?category=`. The screenshot tab and the wallpaper tab list only the flagged rows. The score, category, or people summary is the badge. The reason is the hover text and a line in the detail view.
+
+The vision model is the caption model. Change it with `PHOTOSEARCH_CAPTION_MODEL` or `python index.py --caption-model gemma3:12b`. The server's **Index now** button uses the environment of the server process. `gemma3:12b` and `gemma3:27b` are the larger vision tags when 4B captions or scores are too thin. `gemma3:270m` and `gemma3:1b` are text-only and cannot caption or score.
 
 ## Requirements
 
 - macOS 13 or later on Apple Silicon
 - Python 3.11+
-- A recent Ollama
+- Ollama 0.6 or later (gemma3) and a build that can serve EmbeddingGemma 2
 
-Image input to Ollama's `/api/embed` is new. EmbeddingGemma 2 support was merged in October 2026, so update Ollama before you start. This project does not vendor model weights and does not check that a given Ollama build actually has the model.
+This project does not vendor model weights.
 
 ## Setup
 
-Pull the model and check it:
+Pull both models and check them:
 
 ```bash
 ollama pull embeddinggemma-2:440m
+ollama pull gemma3:4b
 ollama show embeddinggemma-2:440m    # capabilities should list vision
+ollama show gemma3:4b                # text and image input
 ```
 
-The `440m` tag is the text + vision build. The full `740m` build adds an audio encoder this app does not use. If `ollama show` does not list vision, you are on an old Ollama or the wrong tag. Stick to the default or bf16 builds. The model card warns that float16 silently produces NaN or degraded vectors.
+`embeddinggemma-2:440m` is the text + vision build. The full `740m` build adds an audio encoder this app does not use. The app embeds text only. Stick to the default or bf16 builds of EmbeddingGemma. The model card warns that float16 silently produces NaN or degraded vectors.
+
+`gemma3:4b` is the smallest Gemma 3 tag that accepts images (about 3.4 GB, text and image input on the Ollama library). It needs Ollama 0.6 or later.
 
 Then the Python side, from a clone of this repo:
 
@@ -64,7 +252,7 @@ That installs `osxphotos`, `requests`, `pillow`, `pillow-heif`, `fastapi`, `uvic
 
 **Full Disk Access.** `osxphotos` reads the library's internal database, and macOS blocks that by default. Open System Settings → Privacy & Security → Full Disk Access and add your terminal app (Terminal, iTerm, or whatever you use). That covers both `python index.py` and a server you start from the same terminal. A server started by launchd does not inherit it; that case is under [Keep it updated](#keep-it-updated).
 
-**Thumbnails when the full photo is not downloaded.** If Photos is set to "Optimize Mac Storage", the original — and the edited file, when there is one — may not be on disk. The indexer then uses a local preview. It picks the largest file in `path_derivatives` that exists. When that list is empty, it checks any other thumbnail or preview path osxphotos exposes (for example `path_thumbnail` or `path_preview`). Those rows are stored with `is_derivative = 1`, embedded, and given a JPEG thumbnail immediately, so they are searchable before the full photo is downloaded. A later run upgrades them to the full file once it is on disk and re-embeds. The embedder shrinks every image to 768px on the long side, so a preview searches about as well as the original. Photos with no local file at all are skipped and counted in the run summary.
+**Thumbnails when the full photo is not downloaded.** If Photos is set to "Optimize Mac Storage", the original — and the edited file, when there is one — may not be on disk. The indexer then uses a local preview. It picks the largest file in `path_derivatives` that exists. When that list is empty, it checks any other thumbnail or preview path osxphotos exposes (for example `path_thumbnail` or `path_preview`). Those rows are stored with `is_derivative = 1`, captioned from that preview, and given a JPEG thumbnail immediately, so they are searchable before the full photo is downloaded. A later run upgrades them to the full file once it is on disk and captions again. Photos with no local file at all are skipped and counted in the run summary.
 
 If iCloud removes the source file after a photo was indexed, `/api/image/{uuid}` does not 404. It serves the cached thumbnail in `thumbs/<uuid>.jpg`. An unknown UUID still 404s, and so does a photo whose source file and cached thumbnail are both missing.
 
@@ -83,15 +271,26 @@ uvicorn server:app --host 127.0.0.1 --port 8000
 
 Open http://127.0.0.1:8000. Once the server is up, **Index now** on that page runs the indexer for you. The terminal commands above do the same work.
 
-The first full run is the slow one. There are no reliable throughput numbers for EmbeddingGemma 2 through Ollama yet, so time the album run and extrapolate. The indexer prints photos per second as it goes. HEIC decoding on the Python side is often a real share of the time too. If it is slow, try a larger `BATCH_SIZE` in `index.py` before anything else. Later runs only touch what changed and usually finish in seconds.
+Captioning is much slower than the old image embedding. Each photo is one vision request for the caption and one for the aesthetic score, and the log prints each of those with its time, a running average, and an estimate for the captions still to go. Time an album and extrapolate. Later runs only touch new photos, edits, derivative upgrades, a model change, or features that were never scored.
 
-The page is a search box, a masonry grid of thumbnails, and a click-to-enlarge view. The score in the viewer is raw cosine similarity. Text-to-image scores sit well below text-to-text scores, and the number only means something relative to other results for the same query. Look at a few queries on your own library before deciding whether a cutoff makes sense. The score is there for debugging.
+An existing database from the image-embedding indexer is migrated in place. `connect()` adds the caption columns with `ALTER TABLE` and creates `photo_features` and the FTS table. Rows that have no caption are captioned on the next run, and the old image vector is replaced by the caption vector. Until that photo is captioned it still sits in the old vector space and will rank poorly. Let the run finish before you judge the results. Photos that already have a caption but no aesthetic score are scored on the next run without a new caption.
+
+The log looks like this:
+
+```
+12 photos in scope, 12 to caption, 0 to re-embed, 12 to score, 0 removed, 0 with no local file
+Caption model: gemma3:4b
+  aesthetic ABCD… 1.8s score 7.5
+  caption 1/12 ABCD… 3.2s (avg 3.2s, about 35s left)
+```
+
+The page is a search box, a masonry grid, and a click-to-enlarge view. Hover a result for the caption. The detail view shows the full caption, the aesthetic score and reason, the date, place, people, and Apple labels.
 
 ## Keep it updated
 
 Indexing is on demand. Nothing runs on a timer.
 
-With the server up, use **Index now** (it reads **Re-index** once the library has been indexed). The button calls `POST /api/index`, stays disabled while the job runs, and polls `GET /api/index/status` until the job succeeds or fails. It then refreshes the photo count. If a search is already on screen, it runs that search again. The server reloads its in-memory vectors when `index.version` changes, so the new photos are searchable without a restart.
+With the server up, use **Index now** (it reads **Re-index** once the library has been indexed). The button calls `POST /api/index`, stays disabled while the job runs, and polls `GET /api/index/status` until the job succeeds or fails. While the job runs, the status line shows how many photos are done and how long the last one took. It then refreshes the photo count, the current search, or the feature tab you are on.
 
 `POST /api/index` returns as soon as the run has been accepted. The body may be empty. An optional album limits the run, either as JSON (`{"album": "Favorites"}`) or as a query parameter (`?album=Favorites`). Omit it to index the whole library. The response is `202 Accepted` when a run starts, and `409 Conflict` with `{"detail": "An index job is already running"}` when one is already in progress.
 
@@ -104,17 +303,20 @@ With the server up, use **Index now** (it reads **Re-index** once the library ha
 | `album` | The album for this run, or null for the whole library |
 | `summary` | Counts from the run, once it finishes |
 | `error` | The last error, when the run failed |
+| `progress` | While running, `{done, total, uuid, seconds}` for the latest photo. Otherwise null |
 
 The CLI is the same indexer:
 
 ```bash
 python index.py --album "Favorites"
 python index.py
+PHOTOSEARCH_CAPTION_MODEL=gemma3:12b python index.py
+python index.py --caption-model gemma3:27b
 ```
 
 A file lock (`index.lock`) covers every run, whether it started from the button, the API, or the CLI. A second run does not start. The CLI prints `Another index run is in progress; exiting.` The API returns 409 when it can see the lock or an in-process job. If the lock is taken in the gap after the 202, the job is recorded as failed with that same message.
 
-Ollama has to be running. If it is not, the job fails with `Can't reach Ollama` and does not write photo rows. Set Ollama to open at login (Ollama's settings, or System Settings → General → Login Items). A crash in the middle of a run is different: each batch is committed, so the next run continues with whatever already landed. Search keeps working during a run.
+Ollama has to be running, and both models have to be pulled. If Ollama is down, the job fails with `Can't reach Ollama` and does not write photo rows. If the vision model is missing, it fails with `Caption model … is not installed` and the `ollama pull` command, again before any photo write. Set Ollama to open at login. A crash in the middle of a run is different: each photo is committed, so the next run continues with whatever already landed. Search keeps working during a run, and photos from a published batch show up on the next query without waiting for the whole library.
 
 **Full Disk Access for a launchd server.** A server you start from a terminal that already has Full Disk Access can index. launchd does not inherit that permission. Grant it to the real Python binary. The venv's `python` is a symlink, so find the real one and add that path in System Settings:
 
@@ -144,22 +346,26 @@ To leave the server up, a launchd agent can run uvicorn with `KeepAlive`. Bind i
 
 | What happens in Photos | What the next run does |
 |---|---|
-| New photo imported or synced | Embeds it, makes a thumbnail |
-| Photo edited (crop, filter) | `date_modified` changed, so it re-embeds from the edited file |
-| iCloud original finishes downloading | Upgrades a thumbnail or preview (`is_derivative = 1`) to the full photo and re-embeds |
-| Photo deleted | Removes the row and thumbnail (full-library runs only; `--album` does not delete) |
-| You change `MODEL`, `DIM`, or the text prefix in `embedder.py` | `MODEL_ID` changes, so the next run re-embeds everything. It is resumable. |
+| New photo imported or synced | Captions it, scores it, embeds the document, makes a thumbnail |
+| Photo edited (crop, filter) | `date_modified` changed, so it re-captions and re-scores from the edited file |
+| iCloud original finishes downloading | Upgrades a thumbnail or preview (`is_derivative = 1`) to the full photo, then re-captions and re-scores |
+| Photo added to an album, or a place or face name appears | Keeps the caption and re-embeds the document with the new metadata |
+| Photo deleted | Removes the row, the feature rows, the FTS row, and the thumbnail (full-library runs only; `--album` does not delete) |
+| You change `MODEL`, `DIM`, or the document prefix marker in `embedder.py` | Re-embeds stored captions. It does not call the vision model again |
+| You change `CAPTION_PROMPT` and bump `PROMPT_VERSION` | Re-captions, then re-embeds. Existing feature scores stay until the picture changes |
+| You change a feature prompt and bump its `prompt_version`, or add a feature | One vision call per photo that asks only for that field. Captions and the other features stay |
+| A photo was indexed before captions existed | `description` is null, so the next run captions and scores it |
 
-Changing the model gives a mixed index while the re-embed runs. Rows from the old model live in a different vector space and will rank badly. For a personal app that is fine; let one run finish before searching. If it ever matters, filter the server's load query to `WHERE model = ?` for the current model.
-
-A photo is re-embedded when any of these is true:
+A photo is captioned again when any of these is true:
 
 - Its UUID is not in the database yet.
 - Its `date_modified` changed.
-- It was embedded from a thumbnail or preview (`is_derivative = 1`) and the full photo is now on disk.
-- It was embedded with a different `MODEL_ID`.
+- It was captioned from a thumbnail or preview (`is_derivative = 1`) and the full photo is now on disk.
+- It has no caption, or `caption_model` is not the current vision model and prompt version.
 
-Text queries are prefixed with `task: search result | query: ` because EmbeddingGemma 2 was trained with instruction prefixes and Ollama sends text verbatim. Images are sent with no prefix. Ollama cannot decode HEIC, so Pillow (with `pillow-heif`) opens every file, applies EXIF rotation, shrinks the long side to 768px, and sends a JPEG. Ollama returns unit vectors; this client normalizes again so a truncated `dimensions` value (256 or 512) still makes the dot product a cosine.
+It is only re-embedded, caption kept, when the embedding `MODEL_ID` changed or the document text changed (metadata). It is only re-scored when a registered feature is missing or was stored under a different vision model or prompt version.
+
+Changing the embedding model or the caption model gives a mixed index while the run is in progress. For a personal app that is fine; let one run finish before you judge the ranking.
 
 The version file is how the server knows to reload. The database file's mtime is the wrong signal, because in WAL mode writes land in the `-wal` file first.
 
@@ -167,11 +373,11 @@ The version file is how the server knows to reload. The database file's mtime is
 
 Bind the server to `127.0.0.1` only, as in the command above. It hands your photos to anyone who can reach the port, and there is no auth. Do not put it on `0.0.0.0` or behind a tunnel you do not control.
 
-`/api/image/{uuid}` only opens paths that are already stored in the database, or the cached thumbnail for that same UUID. The UUID in the URL is a lookup key, not a filesystem path. When the recorded file is gone, the cached thumbnail is served only if that UUID is in the index.
+`/api/image/{uuid}` only opens paths that are already stored in the database, or the cached thumbnail for that same UUID. The UUID in the URL is a lookup key, not a filesystem path. When the recorded file is gone, the cached thumbnail is served only if that UUID is in the index. Captions and feature reasons are shown as text, not as HTML.
 
 ## Tests
 
-The automated suite runs on Linux. It does not open a Photos library or talk to Ollama. `osxphotos` is replaced with fake `PhotoInfo` objects pointed at generated JPEGs (and a HEIC, when Pillow can write one). Ollama's `/api/embed` is replaced with a deterministic fake that returns non-unit vectors, so the suite can check that they are normalized. The data directory is redirected to a temp folder.
+The automated suite runs on Linux. It does not open a Photos library or talk to Ollama. `osxphotos` is replaced with fake `PhotoInfo` objects pointed at generated JPEGs (and a HEIC, when Pillow can write one). Ollama's `/api/embed` and `/api/chat` are replaced with a deterministic fake. Feature replies are JSON scores derived from the image bytes. The data directory is redirected to a temp folder.
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
@@ -183,49 +389,46 @@ GitHub Actions runs that on Ubuntu with Python 3.11 (`.github/workflows/tests.ym
 
 What the suite covers:
 
-- A new photo is embedded and gets a thumbnail.
-- An edited photo (`date_modified` changes) is re-embedded.
-- A deleted photo loses its row and thumbnail, including when an `--album` run must not delete it.
-- A preview is upgraded to the original once that file is on disk.
-- A `MODEL_ID` change re-embeds.
+- A new photo is captioned, scored, embedded from the document prefix, and gets a thumbnail. The document includes the date, labels, and album. A second run with nothing changed does not call Ollama.
+- An edited photo is re-captioned. A derivative is upgraded to the original and captioned again. A thumbnail-only photo is indexed, then upgraded.
+- A deleted photo loses its row, its FTS row, its feature row, and its thumbnail. An `--album` run does not delete it.
+- An old image-embedding schema gains the caption columns without dropping the row, and the next run captions that photo.
+- A photo that already has a caption but no feature score is scored without a new caption. A feature prompt version change re-scores the same way. A caption-model change re-captions.
+- A feature reply that is not JSON keeps the caption and leaves the score missing.
+- An embedding-model change re-embeds the stored caption and does not call the vision model.
 - The lock makes an overlapping CLI run exit with "Another index run is in progress".
-- `POST /api/index` starts a background run. `GET /api/index/status` reports running, succeeded (with a summary), and failed (including "Can't reach Ollama"). A second request while that job or the file lock is held returns 409.
-- A photo with only a thumbnail or derivative on disk is embedded with `is_derivative = 1` and upgraded when the full file appears.
-- `/api/image` serves the cached thumbnail when the recorded source file is missing, and 404s when the UUID is unknown or neither file exists.
-- A crash after the first batch keeps those rows, and the next run embeds only the rest.
-- Ollama being unreachable raises "Can't reach Ollama" and writes no photo rows, thumbnails, or version bump.
-- Text queries get the task prefix and images do not.
-- Vectors are re-normalized, including a zero vector, which stays finite.
-- Search ranks by cosine, and stats report the count.
+- `POST /api/index` starts a background run and reports progress. `GET /api/index/status` reports running, succeeded (with a summary), and failed (including "Can't reach Ollama" and a missing caption model). A second request while that job or the file lock is held returns 409.
+- `/api/image` serves the cached thumbnail when the recorded source file is missing, converts HEIC, shrinks a large JPEG, and 404s when the UUID is unknown or neither file exists.
+- A crash after two photos keeps those rows, and the next run captions only the rest.
+- Ollama being unreachable raises "Can't reach Ollama" and writes no photo rows, thumbnails, or version bump. Deleting the last photo does not contact Ollama.
+- Queries use the search prefix. Documents use the document prefix. Vectors are re-normalized, including a zero vector.
+- Search order follows caption cosine, and a keyword hit in the caption is fused above a higher cosine that does not share the word. `min_aesthetic` drops photos below the bar. `/api/features/aesthetic` sorts by score.
 - The server reloads when `index.version` changes, and not merely because a row was committed.
-- `/api/image` converts HEIC to JPEG, shrinks a large JPEG, and 404s on an unknown UUID.
-- An empty index returns 0 results and does not contact the embedder.
-- If Ollama is down and the index is not empty, `/api/search` returns 503 with the "Can't reach Ollama" message. The page shows that text.
-- `/` and `/thumbs/...` are served.
+- An empty index returns 0 results and does not contact the embedder. If Ollama is down and the index is not empty, `/api/search` returns 503. The page shows that text.
+- `/` and `/thumbs/...` are served. The page has the search box, the feature tabs, and the aesthetic minimum.
 
 ### Manual testing checklist
 
 These need a real Mac, a Photos library, and Ollama. The Linux suite cannot see them.
 
-- Index one album, search for something you know is in it, and confirm it shows up near the top.
-- Edit a photo in Photos (a heavy crop works well), run the indexer, and confirm the log says 1 to embed and the thumbnail updates.
+- Index one album, search for something you know is in it, and confirm it shows up near the top. Open it and read the caption.
+- Open **Most aesthetic** and confirm the highest scores are the photographs you would actually print, and that each one shows a reason.
+- Search again with minimum aesthetic 8 and confirm the casual snapshots drop out.
+- Edit a photo in Photos (a heavy crop works well), run the indexer, and confirm the log says 1 to caption and the thumbnail updates.
 - Delete a test photo, run the indexer, and confirm the row count drops by 1.
-- Click Index now, wait for the finished message, and search for a photo you know was added.
+- Click Index now, wait for the finished message, and search for a photo you know was added. The status line should count photos while it runs.
 - Run `index.py` twice at once, or start it while a server job is running. The second one should refuse to overlap.
-- Kill the indexer halfway through a big run, start it again, and confirm it picks up where it left off.
-- Search while the indexer is running. Search should keep working, then reflect the new photos on the first query after the run ends.
+- Kill the indexer halfway through a big run, start it again, and confirm it picks up where it left off. Search during the run should keep working.
 - Open a HEIC photo in the viewer to confirm the server converts it.
 - If the server is started by launchd, trigger Index now and confirm the library opens. A Full Disk Access failure shows up as the job's error, not as an empty search.
 - Quit Ollama and run the indexer. It should exit with the "Can't reach Ollama" message and write nothing.
-- Search for something photographed in a screenshot or sign ("parking sign", "wifi password"). EmbeddingGemma 2 can sometimes match text inside images, but nobody has published a solid evaluation of that, so this tells you whether you need the OCR step below.
+- Search for a place name or a person's name from Photos, and for a word you can read in a picture.
 
 ## Known limits and what to build next
 
-Ordered roughly by payoff per hour of work.
-
-1. **Better image model.** EmbeddingGemma 2 trades some image quality for size. On Google's published MMEB image numbers, Qwen3-VL-Embedding-2B scores far higher (75.0 vs 57.3), at about 3x the parameters. If that model or a successor is available in Ollama, it is a one-line change to `MODEL` and `DIM`. The `model` column handles the migration. This repo does not claim that model is in Ollama today.
-2. **Filters.** Dates, GPS, and Apple's labels are already stored. Add `from`/`to` query params and filter the candidate rows before the dot product. Place names need reverse geocoding, but `osxphotos` also exposes `p.place`, which can go in a new column.
-3. **Hybrid ranking with Apple labels.** Put labels into an SQLite FTS5 table, run a keyword search alongside the vector search, and merge the two ranked lists with reciprocal rank fusion. This helps on queries with an exact object name.
-4. **VLM captions and OCR.** Add a second, slower pass that captions each photo with a local vision model on the same Ollama server, and runs Apple's Vision framework OCR on screenshots and documents. Embed the captions with EmbeddingGemma 2 too (using its document prefix, `title: none | text: `), so captions and photos share one vector space, and add them to the hybrid ranking. Matching text that appears inside a photo is unevaluated today; don't treat a lucky screenshot query as evidence that OCR is unnecessary.
-5. **Video.** Sample 3 to 5 frames per video, embed each, and score the video by its best frame.
-6. **Native app.** Port to Swift with PhotoKit. `PHPersistentChangeToken` replaces the full metadata scan with a "what changed since last time" query, and EmbeddingGemma 2 can run on-device through MLX or a Core ML conversion instead of Ollama.
+1. **A larger vision model** when 4B captions or scores are too vague. `PHOTOSEARCH_CAPTION_MODEL=gemma3:12b` or `gemma3:27b`. The stored model ids re-caption and re-score on the next run.
+2. **Filters.** Dates and place names are already stored. Add `from`/`to` on the query and filter the candidate rows before the dot product.
+3. **Dedicated OCR** for screenshots and documents. The caption transcribes text that is clearly readable and misses small print.
+4. **More features.** A new `Feature` in `features.py` is enough. The next index run backfills it. The tab appears from `GET /api/features`.
+5. **Video.** Sample 3 to 5 frames per video, caption each, and score the video by its best frame.
+6. **Native app.** Port to Swift with PhotoKit. `PHPersistentChangeToken` replaces the full metadata scan with a "what changed since last time" query.
