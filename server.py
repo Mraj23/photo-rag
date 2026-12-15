@@ -432,9 +432,22 @@ def feature_browse(
     }
 
 
+def _public_hit(item):
+    """Fields the page shows. Ranking numbers stay available for the API."""
+    return {
+        "uuid": item["uuid"],
+        "date": item.get("date"),
+        "place": item.get("place"),
+        "description": item.get("description"),
+        "labels": item.get("labels") or [],
+        "persons": item.get("persons") or [],
+    }
+
+
 @app.get("/api/search")
 def search(
-    q: str = Query(..., min_length=1, max_length=200),
+    q: str | None = Query(default=None, max_length=200),
+    view: str | None = Query(default=None),
     k: int = Query(60, le=500),
     min_aesthetic: float | None = Query(default=None, ge=1, le=10),
     min_technical: float | None = Query(default=None, ge=1, le=10),
@@ -451,6 +464,37 @@ def search(
 ):
     index = get_index()
     index.refresh_if_changed()
+    text = (q or "").strip()
+    if view is not None and view not in ranking.VIEWS:
+        raise HTTPException(422, "view must be one of " + ", ".join(ranking.VIEWS))
+    if not text and view is None:
+        raise HTTPException(422, "q is required")
+    if view is not None and not text:
+        chosen = [item for item in index.meta if ranking.in_view(item, view)]
+        chosen.sort(key=ranking.browse_key)
+        return {
+            "total": len(chosen),
+            "excluded": 0,
+            "view": view,
+            "results": [
+                {**_public_hit(item), "score": None, "similarity": None}
+                for item in chosen[:k]
+            ],
+        }
+    if view is not None:
+        pool = [item for item in index.meta if ranking.in_view(item, view)]
+        by_uuid = {item["uuid"]: i for i, item in enumerate(index.meta)}
+        if not pool:
+            return {"total": 0, "excluded": 0, "view": view, "results": []}
+        try:
+            query = get_embedder().text(text)
+        except RuntimeError as exc:
+            raise HTTPException(503, str(exc)) from None
+        matrix = index.matrix[[by_uuid[item["uuid"]] for item in pool]]
+        scores = matrix @ query
+        keywords = ranking.keyword_uuids(text)
+        fused = ranking.fuse(scores, pool, keywords, len(pool))
+        return {"total": len(pool), "excluded": 0, "view": view, "results": fused[:k]}
     filters = _filters_from(
         min_aesthetic, min_technical, min_keeper,
         scene, people, pose, energy, capture, wallpaper,
@@ -467,14 +511,14 @@ def search(
     if n == 0:
         return {"total": 0, "excluded": excluded, "results": []}
     try:
-        query = get_embedder().text(q)
+        query = get_embedder().text(text)
     except RuntimeError as exc:
         # Same message the indexer raises. A generic 500 hides it from the page.
         raise HTTPException(503, str(exc)) from None
     scores = matrix @ query
     # Keyword lookup hits SQLite and does not touch the in-memory matrix, so a
     # caption run can commit rows without blocking this request.
-    keywords = ranking.keyword_uuids(q)
+    keywords = ranking.keyword_uuids(text)
     fused = ranking.fuse(scores, meta, keywords, n)
     boosts = _boosts_from(boost_aesthetic, boost_technical, boost_keeper)
     ranked = ranking.apply_boosts(fused, boosts)[:k]
