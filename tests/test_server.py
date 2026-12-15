@@ -343,6 +343,10 @@ def test_static_and_thumbs_mounts(client):
     assert "Screenshots" in page.text
     assert 'data-view="scenery"' in page.text
     assert "boost_aesthetic" not in page.text
+    assert "columns:" in page.text
+    assert "height: auto" in page.text
+    assert "aspect-ratio: 1" not in page.text
+    assert "object-fit: cover" not in page.text
     assert 'id="indexBtn"' in page.text
 
 

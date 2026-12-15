@@ -293,7 +293,7 @@ Caption model: gemma3:4b
   caption 1/12 ABCD… 3.2s (avg 3.2s, about 35s left)
 ```
 
-The page is a search box, category pills, and a square photo grid. Click a photo for the caption, the date, and the place. There are no score badges on the grid.
+The page is a search box, category pills, and a masonry grid. Each photo keeps its own aspect ratio. Click a photo for the caption, the date, and the place. There are no score badges on the grid.
 
 ## Keep it updated
 
