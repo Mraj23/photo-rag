@@ -244,7 +244,7 @@ def blend_score(fused: float, item, boosts: dict) -> float:
 # city, travel, pets, events, and other. Scenery is the place-like ones.
 KEEPER_BEST = 7
 SCENERY_SCENES = frozenset({"nature", "city", "travel"})
-VIEWS = ("all", "best", "wallpapers", "people", "scenery", "captures")
+VIEWS = ("all", "best", "people", "scenery", "captures")
 
 
 def _people_count(item) -> str | None:
@@ -267,10 +267,6 @@ def is_best_shot(item) -> bool:
     return aesthetic >= 8 and technical >= 7
 
 
-def is_wallpaper(item) -> bool:
-    return _feature(item, "wallpaper").get("flag") is True
-
-
 def has_people(item) -> bool:
     named = item.get("persons") or []
     if any(isinstance(name, str) and name.strip() for name in named):
@@ -291,8 +287,6 @@ def in_view(item, view: str) -> bool:
         return True
     if view == "best":
         return is_best_shot(item)
-    if view == "wallpapers":
-        return is_wallpaper(item)
     if view == "people":
         return has_people(item)
     if view == "scenery":

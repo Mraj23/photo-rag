@@ -749,3 +749,65 @@ def test_bad_feature_json_keeps_the_caption(ollama, library, tmp_path, monkeypat
     finally:
         conn.close()
     assert count == 0
+
+
+def test_gps_sentinels_are_stored_as_missing(ollama, library, tmp_path):
+    library.photos_list.extend([
+        FakePhoto("zero", write_jpeg(tmp_path / "zero.jpg"), location=(0, 0)),
+        FakePhoto("gone", write_jpeg(tmp_path / "gone.jpg", color=(1, 1, 1)), location=(-180, -180)),
+        FakePhoto("equator", write_jpeg(tmp_path / "eq.jpg", color=(2, 2, 2)), location=(0, 12.5)),
+    ])
+    index.main([])
+    rows = {row[0]: row for row in _rows()}
+    assert rows["zero"][5] is None and rows["zero"][6] is None
+    assert rows["gone"][5] is None and rows["gone"][6] is None
+    assert rows["equator"][5] == 0
+    assert rows["equator"][6] == pytest.approx(12.5)
+
+
+def test_locations_flag_updates_gps_without_calling_ollama(ollama, library, tmp_path, capsys):
+    path = write_jpeg(tmp_path / "tokyo.jpg")
+    photo = FakePhoto("tokyo", path, location=None)
+    library.photos_list.append(photo)
+    index.main([])
+    calls = len(ollama)
+    assert _rows()[0][5] is None
+
+    photo.location = (35.68, 139.69)
+    result = index.main(["--locations"])
+    captured = capsys.readouterr().out
+    assert "No model calls" in captured
+    assert result["locations"] == 1
+    assert len(ollama) == calls
+    row = _rows()[0]
+    assert row[5] == pytest.approx(35.68)
+    assert row[6] == pytest.approx(139.69)
+    # A second pass with the same point does not rewrite the row.
+    again = index.main(["--locations"])
+    assert again["locations"] == 0
+    assert len(ollama) == calls
+
+
+def test_later_index_refreshes_gps_without_recaptioning(ollama, library, tmp_path):
+    path = write_jpeg(tmp_path / "london.jpg")
+    photo = FakePhoto("london", path, location=None)
+    library.photos_list.append(photo)
+    index.main([])
+    calls = len(ollama)
+    photo.location = (51.5, -0.12)
+    index.main([])
+    assert len(_caption_calls(ollama)) == 1
+    assert len(ollama) == calls
+    row = _rows()[0]
+    assert row[5] == pytest.approx(51.5)
+    assert row[6] == pytest.approx(-0.12)
+
+
+def test_locations_flag_does_not_index_a_new_photo(ollama, library, tmp_path):
+    library.photos_list.append(
+        FakePhoto("fresh", write_jpeg(tmp_path / "fresh.jpg"), location=(48.8, 2.3))
+    )
+    result = index.main(["--locations"])
+    assert result["locations"] == 0
+    assert _rows() == []
+    assert ollama == []

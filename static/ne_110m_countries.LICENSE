@@ -1,0 +1,4 @@
+Natural Earth 1:110m cultural vectors, admin-0 countries.
+Public domain. https://www.naturalearthdata.com/
+Country attributes were removed and coordinates rounded to two decimal degrees.
+The map page loads this file from the same origin. It does not fetch tiles.

@@ -2,18 +2,33 @@
 
 Search an Apple Photos library with plain text. The app runs entirely on your Mac. While indexing, a local Gemma vision model writes a description of each photo. EmbeddingGemma embeds that description, SQLite stores the vector and the text, and a search page on localhost matches a query against those vectors. A keyword index over the same text boosts exact names, places, and words that appear in the picture.
 
-The page is a search box, a row of category pills, and a photo grid. **Index** sits in the corner. A pill with no text query browses that category, best photos first (higher aesthetic score, then higher keeper score). A text query uses the default caption ranking inside the selected category. The filter and boost parameters below stay on the API; the page does not send them.
+The page has two tabs, **Photos** and **Map**, a search box, and a row of category pills. **Index** sits in the corner. A pill with no text query browses that category, best photos first (higher aesthetic score, then higher keeper score). A text query uses the default caption ranking inside the selected category. The same pills and query filter the map. The filter and boost parameters below stay on the API; the page does not send them.
 
 | Pill | Which photos |
 |---|---|
 | All | Everything except screenshots and documents |
 | Best shots | Keeper score 7 or higher. If keeper was never scored, aesthetic at least 8 and technical at least 7 |
-| Wallpapers | The derived wallpaper rule (aesthetic at least 8, technical at least 7, no people) |
 | People | People count is solo, couple, or group, or Photos has a face name on the photo |
 | Scenery | Scene is `nature`, `city`, or `travel` |
 | Screenshots & docs | Capture is screenshot, receipt, document, whiteboard, or meme |
 
-Those captures stay out of All and every other pill. The scene values the model can return are `food`, `nature`, `city`, `travel`, `pets`, `events`, and `other`.
+Those captures stay out of All and every other pill, on both tabs. The scene values the model can return are `food`, `nature`, `city`, `travel`, `pets`, `events`, and `other`.
+
+## Map
+
+**Map** draws where photos were taken. The outline is Natural Earth 1:110m admin-0 countries, public domain, stored in the repo as `static/ne_110m_countries.geojson`. The page draws it with SVG. There is no tile server, font, or script from the network. Scroll or pinch to zoom, and drag to pan. The first open fits the map to the photos in the current category. Markers cluster as you zoom out. A cluster is a rounded thumbnail with a count. Click it and those photos open in the same masonry grid; click a photo for the caption.
+
+The line on the map, such as "312 of 405 photos have a location", counts photos in the current category and query. Screenshots and documents stay off every pill except Screenshots & docs.
+
+Coordinates come from the Photos library (`photo.location` in osxphotos). Missing GPS is stored as no location. So are the sentinels `0,0` and `-180,-180`, which Photos uses when a picture has no GPS. A real point on the equator is kept.
+
+Latitude and longitude are nullable columns on `photos`. `connect()` adds them if an older database does not have them. If the library was indexed before this map, fill coordinates without captioning and without calling Ollama:
+
+```bash
+python index.py --locations
+```
+
+That only updates rows that are already indexed. A normal `python index.py` also refreshes coordinates for photos it does not re-caption. Restart the server, or wait for it to notice `index.version`, then open the Map tab.
 
 The size target is 10k to 50k photos. At that size a brute-force scan of one numpy matrix is a few milliseconds, so there is no vector index. The database is about 3 KB per photo for the vector, plus the caption and one small feature row. Thumbnails are about 40 KB each.
 
@@ -104,7 +119,7 @@ Hard filters run before the fusion. A photo that is missing the feature a filter
 
 With no `capture` param, known screenshots, receipts, documents, whiteboards, and memes are hidden, and a photo that has not been classified yet stays searchable. Choosing categories (`capture=none`, or `capture=none&capture=screenshot`) is a hard filter: a photo with no capture label is excluded and counted.
 
-The same params apply to `GET /api/features/{name}`. Boosts are search-only. The page does not send filters or boosts. A category is `view` (`all`, `best`, `wallpapers`, `people`, `scenery`, `captures`), and the page keeps `view` and `q` in the address bar.
+The same params apply to `GET /api/features/{name}`. Boosts are search-only. The page does not send filters or boosts. A category is `view` (`all`, `best`, `people`, `scenery`, `captures`), and the page keeps `view` and `q` in the address bar. There is no Wallpapers pill. The wallpaper score is still computed and stored.
 
 ### Boosts
 
@@ -293,7 +308,7 @@ Caption model: gemma3:4b
   caption 1/12 ABCD… 3.2s (avg 3.2s, about 35s left)
 ```
 
-The page is a search box, category pills, and a masonry grid. Each photo keeps its own aspect ratio. Click a photo for the caption, the date, and the place. There are no score badges on the grid.
+The page is a search box, category pills, and a masonry grid. **Photos** and **Map** are the two tabs. Each photo keeps its own aspect ratio. Click a photo for the caption, the date, and the place. There are no score badges on the grid.
 
 ## Keep it updated
 

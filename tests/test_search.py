@@ -122,7 +122,7 @@ def test_views_hide_screenshots_except_in_captures():
     rows = [photo, shot, named, city, food, fallback]
     assert [item["uuid"] for item in rows if search.in_view(item, "all")] == ["ridge", "sam", "street", "lunch", "print"]
     assert [item["uuid"] for item in rows if search.in_view(item, "best")] == ["ridge", "print"]
-    assert [item["uuid"] for item in rows if search.in_view(item, "wallpapers")] == ["ridge"]
+    assert "wallpapers" not in search.VIEWS
     assert [item["uuid"] for item in rows if search.in_view(item, "people")] == ["sam"]
     assert [item["uuid"] for item in rows if search.in_view(item, "scenery")] == ["ridge", "sam", "street"]
     assert [item["uuid"] for item in rows if search.in_view(item, "captures")] == ["screen"]

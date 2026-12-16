@@ -297,6 +297,11 @@ def main(argv=None, on_progress=None):
         help="Ollama vision model that writes captions "
         f"(default: {captioner.DEFAULT_CAPTION_MODEL}, or $PHOTOSEARCH_CAPTION_MODEL)",
     )
+    ap.add_argument(
+        "--locations",
+        action="store_true",
+        help="write GPS coordinates for photos already indexed; do not caption or call Ollama",
+    )
     args = ap.parse_args(argv)
 
     # connect() is what creates the data directory, but the lock has to be
@@ -309,6 +314,8 @@ def main(argv=None, on_progress=None):
         except BlockingIOError:
             print("Another index run is in progress; exiting.")
             return {"busy": True}
+        if args.locations:
+            return _locations_only(args)
         return _run(args, on_progress)
     finally:
         lock.close()
@@ -416,12 +423,116 @@ def _publish():
     db.VERSION_FILE.write_text(datetime.now(timezone.utc).isoformat())
 
 
+def clean_coordinates(lat, lon):
+    """A real GPS point, or no location.
+
+    osxphotos uses ``(None, None)`` when a photo has no GPS. The Photos
+    database also stores the sentinels ``0, 0`` and ``-180, -180`` for a
+    missing location. A point on the equator (latitude 0 and some other
+    longitude) is kept.
+    """
+    try:
+        lat = float(lat)
+        lon = float(lon)
+    except (TypeError, ValueError):
+        return None, None
+    if lat != lat or lon != lon:  # NaN
+        return None, None
+    if (lat == 0.0 and lon == 0.0) or (lat == -180.0 and lon == -180.0):
+        return None, None
+    if abs(lat) > 90 or abs(lon) > 180:
+        return None, None
+    return lat, lon
+
+
 def _location(photo):
     # osxphotos documents location as a tuple or None. (None, None) means no GPS.
     if not photo.location:
         return None, None
-    lat, lon = photo.location
-    return lat, lon
+    try:
+        lat, lon = photo.location
+    except (TypeError, ValueError):
+        return None, None
+    return clean_coordinates(lat, lon)
+
+
+def _same_coord(left, right):
+    if left is None or right is None:
+        return left is None and right is None
+    return float(left) == float(right)
+
+
+def _scrub_sentinels(conn):
+    """Clear stored 0,0 and -180,-180 values left by older index runs."""
+    cur = conn.execute(
+        """UPDATE photos SET lat = NULL, lon = NULL
+           WHERE NOT (lat IS NULL AND lon IS NULL)
+             AND (
+               lat IS NULL OR lon IS NULL
+               OR (lat = 0 AND lon = 0)
+               OR (lat = -180 AND lon = -180)
+               OR lat < -90 OR lat > 90
+               OR lon < -180 OR lon > 180
+             )"""
+    )
+    return cur.rowcount
+
+
+def update_locations(conn, photos):
+    """Write GPS for photos that are already indexed.
+
+    This does not caption, embed, or insert a row. A photo that has never
+    been indexed is left alone.
+    """
+    changed = _scrub_sentinels(conn)
+    stored = {
+        uuid: (lat, lon)
+        for uuid, lat, lon in conn.execute("SELECT uuid, lat, lon FROM photos")
+    }
+    for photo in photos:
+        if photo.uuid not in stored:
+            continue
+        lat, lon = _location(photo)
+        old_lat, old_lon = stored[photo.uuid]
+        if _same_coord(old_lat, lat) and _same_coord(old_lon, lon):
+            continue
+        conn.execute(
+            "UPDATE photos SET lat = ?, lon = ? WHERE uuid = ?",
+            (lat, lon, photo.uuid),
+        )
+        changed += 1
+    if changed:
+        conn.commit()
+    return changed
+
+
+def _locations_only(args):
+    """Read GPS from the library and update rows. Does not call Ollama."""
+    conn = db.connect()
+    try:
+        library = osxphotos.PhotosDB()
+        albums = [args.album] if args.album else None
+        photos = library.photos(movies=False, albums=albums)
+        changed = update_locations(conn, photos)
+        if changed:
+            _publish()
+        print(
+            f"Locations: updated {changed} of {len(photos)} photos. No model calls.",
+            flush=True,
+        )
+        return {
+            "busy": False,
+            "seen": len(photos),
+            "captioned": 0,
+            "reembedded": 0,
+            "scored": 0,
+            "failed": 0,
+            "removed": 0,
+            "unavailable": 0,
+            "locations": changed,
+        }
+    finally:
+        conn.close()
 
 
 def _store(conn, photo, path, is_deriv, mod, facts, caption, cap_id, document, vec):
@@ -469,6 +580,10 @@ def _run(args, on_progress=None):
         library = osxphotos.PhotosDB()
         albums = [args.album] if args.album else None
         photos = library.photos(movies=False, albums=albums)
+
+        # Refresh GPS even when the caption is already current, so a normal
+        # index run backfills coordinates without calling Ollama.
+        located = update_locations(conn, photos)
 
         seen, todo, unavailable = set(), [], 0
         for photo in photos:
@@ -668,7 +783,7 @@ def _run(args, on_progress=None):
                 flush=True,
             )
 
-        if done or removed or scored:
+        if done or removed or scored or located:
             _publish()
         return {
             "busy": False,
@@ -679,6 +794,7 @@ def _run(args, on_progress=None):
             "failed": failed,
             "removed": removed,
             "unavailable": unavailable,
+            "locations": located,
         }
     finally:
         conn.close()
