@@ -51,6 +51,8 @@ class FakePhoto:
         path_edited=None,
         path_derivatives=None,
         albums=None,
+        favorite=False,
+        screenshot=False,
     ):
         self.uuid = uuid
         self.path = str(path) if path is not None else None
@@ -62,6 +64,8 @@ class FakePhoto:
         self.path_edited = str(path_edited) if path_edited else None
         self.path_derivatives = [str(p) for p in (path_derivatives or [])]
         self.albums = list(albums or [])
+        self.favorite = favorite
+        self.screenshot = screenshot
 
 
 class FakeLibrary:

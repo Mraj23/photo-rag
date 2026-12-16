@@ -154,17 +154,34 @@ class IndexJob:
 
     def snapshot(self):
         with self._lock:
-            return {
-                "state": self._state,
-                "started_at": self._started_at,
+            started = self._started_at
+            state = self._state
+            progress = self._progress
+            body = {
+                "state": state,
+                "started_at": started,
                 "finished_at": self._finished_at,
                 "album": self._album,
                 "summary": self._summary,
                 "error": self._error,
-                "progress": self._progress,
+                "progress": progress,
             }
+        elapsed = None
+        eta = None
+        if started and state == "running":
+            try:
+                began = datetime.fromisoformat(started)
+                elapsed = round((datetime.now(timezone.utc) - began).total_seconds(), 1)
+            except ValueError:
+                elapsed = None
+            if progress and progress.get("total") is not None:
+                average, _measured = db.caption_average()
+                eta = round(max(0, progress["total"] - progress["done"]) * average, 1)
+        body["elapsed"] = elapsed
+        body["eta"] = eta
+        return body
 
-    def start(self, album):
+    def start(self, argv, album=None):
         with self._lock:
             if self._state == "running":
                 return False
@@ -179,15 +196,21 @@ class IndexJob:
             self._error = None
             self._progress = None
             thread = threading.Thread(
-                target=self._execute, args=(album,), name="photosearch-index", daemon=True
+                target=self._execute, args=(list(argv),), name="photosearch-index", daemon=True
             )
             self._thread = thread
         thread.start()
         return True
 
-    def _execute(self, album):
-        argv = ["--album", album] if album else []
+    def cancel(self):
+        with self._lock:
+            running = self._state == "running"
+        if not running:
+            return False
+        index_mod.request_cancel()
+        return True
 
+    def _execute(self, argv):
         def on_progress(done, total, uuid, seconds):
             with self._lock:
                 self._progress = {
@@ -205,6 +228,9 @@ class IndexJob:
             return
         if not isinstance(result, dict) or result.get("busy"):
             self._finish("failed", error="Another index run is in progress; exiting.")
+            return
+        if result.get("cancelled"):
+            self._finish("cancelled", summary=format_index_summary(result))
             return
         self._finish("succeeded", summary=format_index_summary(result))
 
@@ -238,10 +264,148 @@ def stats():
     return {"total": len(index.meta), "index": index_job.snapshot()}
 
 
+DEFAULT_INDEX_SETTINGS = {
+    "source": "favorites",
+    "albums": [],
+    "folder": "",
+    "since": "",
+    "until": "",
+    "limit": 200,
+    "order": "newest",
+    "include_screenshots": False,
+    "skip_existing": True,
+}
+
+
+def _stored_settings():
+    conn = db.connect()
+    try:
+        raw = db.app_get(conn, "index_settings")
+    finally:
+        conn.close()
+    if not raw:
+        return dict(DEFAULT_INDEX_SETTINGS)
+    try:
+        saved = json.loads(raw)
+    except json.JSONDecodeError:
+        return dict(DEFAULT_INDEX_SETTINGS)
+    if not isinstance(saved, dict):
+        return dict(DEFAULT_INDEX_SETTINGS)
+    merged = dict(DEFAULT_INDEX_SETTINGS)
+    merged.update({key: saved[key] for key in DEFAULT_INDEX_SETTINGS if key in saved})
+    return merged
+
+
+def _save_settings(settings):
+    conn = db.connect()
+    try:
+        db.app_set(conn, "index_settings", json.dumps(settings))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _argv_from_settings(data, album_query=None):
+    """Translate a panel or a legacy album request into CLI flags."""
+    data = dict(data or {})
+    if album_query and "source" not in data and "album" not in data:
+        data["album"] = album_query
+    argv = []
+    label = None
+    source = data.get("source")
+    if source == "favorites":
+        argv.append("--favorites")
+        label = "Favorites"
+    elif source == "folder":
+        folder = data.get("folder")
+        if not isinstance(folder, str) or not folder.strip():
+            raise HTTPException(422, "folder is required")
+        argv.extend(["--folder", folder.strip()])
+        label = folder.strip()
+    elif source == "albums":
+        names = data.get("albums") or []
+        if isinstance(names, str):
+            names = [names]
+        if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+            raise HTTPException(422, "albums must be a list of strings")
+        clean = [name.strip() for name in names if name.strip()]
+        for name in clean:
+            argv.extend(["--album", name])
+        label = ", ".join(clean) or None
+    elif "album" in data and data["album"] is not None:
+        if not isinstance(data["album"], str):
+            raise HTTPException(422, "album must be a string")
+        name = data["album"].strip()
+        if name:
+            argv.extend(["--album", name])
+            label = name
+    elif source not in (None, "", "library"):
+        raise HTTPException(422, "source must be favorites, albums, folder, or library")
+    if data.get("since"):
+        if not isinstance(data["since"], str):
+            raise HTTPException(422, "since must be a date")
+        argv.extend(["--since", data["since"].strip()])
+    if data.get("until"):
+        if not isinstance(data["until"], str):
+            raise HTTPException(422, "until must be a date")
+        argv.extend(["--until", data["until"].strip()])
+    if data.get("limit") not in (None, ""):
+        try:
+            limit = int(data["limit"])
+        except (TypeError, ValueError):
+            raise HTTPException(422, "limit must be an integer") from None
+        if limit < 1 or limit > 100000:
+            raise HTTPException(422, "limit must be from 1 to 100000")
+        argv.extend(["--limit", str(limit)])
+    if data.get("order"):
+        if data["order"] not in ("newest", "oldest", "random"):
+            raise HTTPException(422, "order must be newest, oldest, or random")
+        argv.extend(["--order", data["order"]])
+    if data.get("skip_existing"):
+        argv.append("--skip-existing")
+    if data.get("include_screenshots"):
+        argv.append("--include-screenshots")
+    return argv, label
+
+
+@app.get("/api/library")
+def library():
+    return index_mod.library_catalog()
+
+
+@app.get("/api/index/settings")
+def index_settings():
+    return _stored_settings()
+
+
+@app.post("/api/index/preview")
+async def index_preview(request: Request):
+    raw = await request.body()
+    try:
+        data = json.loads(raw) if raw.strip() else {}
+    except json.JSONDecodeError:
+        raise HTTPException(422, "Request body must be JSON") from None
+    if not isinstance(data, dict):
+        raise HTTPException(422, "Request body must be a JSON object")
+    argv, _label = _argv_from_settings(data)
+    try:
+        return index_mod.preview_selection(index_mod.parser().parse_args(argv))
+    except RuntimeError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+@app.post("/api/index/cancel")
+def cancel_index():
+    if not index_job.cancel():
+        raise HTTPException(409, "No index job is running")
+    return index_job.snapshot()
+
+
 @app.post("/api/index", status_code=202)
 async def start_index(request: Request, album: str | None = Query(default=None)):
     """Start an indexing run and return without waiting for it to finish."""
     raw = await request.body()
+    data = {}
     if raw.strip():
         try:
             data = json.loads(raw)
@@ -249,15 +413,10 @@ async def start_index(request: Request, album: str | None = Query(default=None))
             raise HTTPException(422, "Request body must be JSON") from None
         if not isinstance(data, dict):
             raise HTTPException(422, "Request body must be a JSON object")
-        if "album" in data and data["album"] is not None:
-            if not isinstance(data["album"], str):
-                raise HTTPException(422, "album must be a string")
-            album = data["album"]
-    if isinstance(album, str):
-        album = album.strip() or None
-    else:
-        album = None
-    if not index_job.start(album):
+    argv, label = _argv_from_settings(data, album)
+    if data.get("source"):
+        _save_settings({**DEFAULT_INDEX_SETTINGS, **{key: data[key] for key in DEFAULT_INDEX_SETTINGS if key in data}})
+    if not index_job.start(argv, label):
         raise HTTPException(409, "An index job is already running")
     return index_job.snapshot()
 
