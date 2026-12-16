@@ -177,11 +177,13 @@ def test_new_photo_is_embedded_with_thumbnail(ollama, library, tmp_path, capsys)
     conn = db.connect()
     try:
         indexed = conn.execute(
-            "SELECT document FROM photos_fts WHERE uuid = ?", ("beach",)
+            "SELECT description, albums, dates FROM photos_fts WHERE uuid = ?", ("beach",)
         ).fetchone()
     finally:
         conn.close()
-    assert indexed[0] == rows[0][16]
+    assert indexed[0].startswith("Test caption ")
+    assert "Favorites" in indexed[1]
+    assert "2023" in indexed[2] and "august" in indexed[2]
     conn = db.connect()
     try:
         feature = conn.execute(
@@ -801,6 +803,34 @@ def test_later_index_refreshes_gps_without_recaptioning(ollama, library, tmp_pat
     row = _rows()[0]
     assert row[5] == pytest.approx(51.5)
     assert row[6] == pytest.approx(-0.12)
+
+
+def test_search_text_flag_does_not_call_ollama(ollama, tmp_path, capsys):
+    blob = np.zeros(embedder.DIM, dtype=np.float32).tobytes()
+    conn = db.connect()
+    try:
+        conn.execute(
+            """INSERT INTO photos (
+                uuid, path, is_derivative, date_taken, date_modified, labels, model,
+                embedding, indexed_at, description, place
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            ("temple", "/tmp/t.jpg", 0, "2021-08-01T00:00:00+00:00", "2021-08-01T00:00:00+00:00",
+             "[]", "test", blob, "2021-08-01T00:00:00+00:00", "a quiet temple", "Kyoto"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    result = index.main(["--search-text"])
+    assert "No model calls" in capsys.readouterr().out
+    assert ollama == []
+    assert result["captioned"] == 0
+    conn = db.connect()
+    try:
+        row = conn.execute("SELECT place, dates FROM photos_fts WHERE uuid = 'temple'").fetchone()
+    finally:
+        conn.close()
+    assert row[0] == "Kyoto"
+    assert "summer" in row[1]
 
 
 def test_locations_flag_does_not_index_a_new_photo(ollama, library, tmp_path):

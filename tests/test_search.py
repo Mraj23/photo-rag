@@ -5,12 +5,13 @@ import search
 
 
 def test_fts_query_drops_stopwords_and_quotes_tokens():
-    assert search.fts_query("kids at the beach") == '"kids" OR "beach"'
+    assert search.fts_query("kids at the beach") == '"kids" OR kids* OR "beach" OR beach*'
     assert search.fts_query("the") is None
     assert search.fts_query("a") is None
-    assert search.fts_query('say "hello"') == '"say" OR "hello"'
-    assert search.fts_query("café in Paris") == '"café" OR "Paris"'
+    assert search.fts_query('say "hello"') == '"hello" AND ("say" OR say*)'
+    assert search.fts_query("café in Paris") == '"café" OR café* OR "paris" OR paris*'
     assert search.fts_query("") is None
+    assert search.fts_query('"keep out"') == '"keep out"'
 
 
 def test_keyword_search_orders_by_bm25_and_ignores_stopwords(patched_paths):
@@ -136,4 +137,142 @@ def test_fuse_can_surface_a_keyword_outside_the_vector_pool(monkeypatch):
     hits = search.fuse(scores, meta, ["named"], limit=2)
     assert [hit["uuid"] for hit in hits] == ["near", "named"]
     assert hits[1]["similarity"] == round(float(scores[1]), 4)
-    assert hits[1]["score"] == round(search.KEYWORD_WEIGHT / (search.RRF_K + 1), 4)
+    assert hits[1]["score"] == round(search.FALLBACK_KEYWORD_WEIGHT / (search.RRF_K + 1), 4)
+
+
+def test_exact_term_beats_a_closer_meaning(patched_paths):
+    conn = db.connect()
+    try:
+        db.upsert_fts(conn, "beach", description="kids playing at the beach")
+        db.upsert_fts(conn, "vibe", description="golden sand and waves at dusk")
+        conn.commit()
+    finally:
+        conn.close()
+    meta = [
+        {"uuid": "vibe", "date": "2024-06-01T00:00:00+00:00", "place": None, "persons": []},
+        {"uuid": "beach", "date": "2024-06-01T00:00:00+00:00", "place": None, "persons": []},
+    ]
+    scores = np.array([0.95, 0.15], dtype=np.float32)
+    hits = search.rank(scores, meta, search.parse_query("beach"), limit=2)
+    assert [hit["uuid"] for hit in hits] == ["beach", "vibe"]
+    assert hits[0]["score"] >= search.EXACT_TIER
+
+
+def test_quoted_phrase_requires_the_words_in_order(patched_paths):
+    conn = db.connect()
+    try:
+        db.upsert_fts(conn, "sign", description="a red sign that says keep out")
+        db.upsert_fts(conn, "apart", description="keep the dog out of the garden")
+        conn.commit()
+    finally:
+        conn.close()
+    meta = [{"uuid": "apart"}, {"uuid": "sign"}]
+    scores = np.array([0.99, 0.05], dtype=np.float32)
+    hits = search.rank(scores, meta, search.parse_query('"keep out"'), limit=2)
+    assert [hit["uuid"] for hit in hits] == ["sign"]
+
+
+def test_year_keeps_the_matching_photos(patched_paths):
+    conn = db.connect()
+    try:
+        db.upsert_fts(conn, "old", description="kids at the beach", dates="2023 july summer")
+        db.upsert_fts(conn, "new", description="kids at the beach", dates="2024 july summer")
+        conn.commit()
+    finally:
+        conn.close()
+    meta = [
+        {"uuid": "new", "date": "2024-07-04T00:00:00+00:00", "place": None, "persons": []},
+        {"uuid": "old", "date": "2023-07-04T00:00:00+00:00", "place": None, "persons": []},
+    ]
+    scores = np.array([0.9, 0.2], dtype=np.float32)
+    hits = search.rank(scores, meta, search.parse_query("beach 2023"), limit=2)
+    assert [hit["uuid"] for hit in hits] == ["old"]
+    assert search.parse_query("beach 2023").embed_text == "beach"
+
+
+def test_unknown_year_falls_back_to_text(patched_paths):
+    conn = db.connect()
+    try:
+        db.upsert_fts(conn, "beach", description="kids at the beach")
+        conn.commit()
+    finally:
+        conn.close()
+    meta = [{"uuid": "beach", "date": "2024-07-04T00:00:00+00:00", "place": None, "persons": []}]
+    hits = search.rank(np.array([0.4], dtype=np.float32), meta, search.parse_query("beach 1999"), limit=1)
+    assert [hit["uuid"] for hit in hits] == ["beach"]
+
+
+def test_person_name_outranks_a_caption_mention(patched_paths):
+    conn = db.connect()
+    try:
+        db.upsert_fts(conn, "named", description="a portrait outdoors", persons="Zelda")
+        db.upsert_fts(
+            conn, "book",
+            description="a long caption about zelda the character in a book on a table by the window",
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    assert search.keyword_uuids("zelda")[0] == "named"
+
+
+def test_place_and_person_constraints(patched_paths):
+    blob = np.zeros(4, dtype=np.float32).tobytes()
+    conn = db.connect()
+    try:
+        for uuid, place, persons, description, taken in (
+            ("mom", "Paris, France", '["Mom"]', "a street cafe", "2019-05-01T00:00:00+00:00"),
+            ("shore", "Big Sur", "[]", "sunset over the pacific", "2019-06-01T00:00:00+00:00"),
+        ):
+            conn.execute(
+                """INSERT INTO photos (
+                    uuid, path, is_derivative, date_taken, date_modified, labels, model,
+                    embedding, indexed_at, description, place, persons
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (uuid, "/tmp/x", 0, taken, taken, "[]", "test", blob, taken, description, place, persons),
+            )
+        conn.commit()
+        search.backfill_fts(conn)
+        conn.commit()
+    finally:
+        conn.close()
+    meta = [
+        {"uuid": "shore", "place": "Big Sur", "persons": [], "date": "2019-06-01T00:00:00+00:00"},
+        {"uuid": "mom", "place": "Paris, France", "persons": ["Mom"], "date": "2019-05-01T00:00:00+00:00"},
+    ]
+    scores = np.array([0.95, 0.1], dtype=np.float32)
+    hits = search.rank(scores, meta, search.prepare("Mom in Paris"), limit=2)
+    assert [hit["uuid"] for hit in hits] == ["mom"]
+
+
+def test_old_keyword_table_is_rebuilt_from_stored_fields(patched_paths):
+    blob = np.zeros(4, dtype=np.float32).tobytes()
+    conn = db.connect()
+    conn.execute(
+        """INSERT INTO photos (
+            uuid, path, is_derivative, date_taken, date_modified, labels, model,
+            embedding, indexed_at, description, place
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+        ("kyoto", "/tmp/x", 0, "2020-04-01T00:00:00+00:00", "2020-04-01T00:00:00+00:00",
+         "[]", "test", blob, "2020-04-01T00:00:00+00:00", "a temple", "Kyoto, Japan"),
+    )
+    conn.execute("DROP TABLE photos_fts")
+    conn.execute(
+        "CREATE VIRTUAL TABLE photos_fts USING fts5(uuid UNINDEXED, document, tokenize = 'porter unicode61')"
+    )
+    conn.execute("INSERT INTO photos_fts (uuid, document) VALUES ('kyoto', 'unused')")
+    conn.commit()
+    conn.close()
+
+    conn = db.connect()
+    try:
+        cols = [row[1] for row in conn.execute("PRAGMA table_info(photos_fts)")]
+        found = conn.execute(
+            "SELECT description, place, dates FROM photos_fts WHERE uuid = 'kyoto'"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert cols == db.FTS_COLUMNS
+    assert found[0] == "a temple"
+    assert found[1] == "Kyoto, Japan"
+    assert "2020" in found[2] and "spring" in found[2]

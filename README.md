@@ -96,11 +96,37 @@ Images sent to the vision model are JPEGs with the long side at 896px, which is 
 
 ## How a search is ranked
 
-The order is weighted reciprocal rank fusion of two lists. The main list is cosine similarity between the query and each caption document. The second list is an SQLite FTS5 search over the same document (porter tokenizer), which catches exact names, places, album titles, and words written in the photo. The keyword list is weighted at 0.35 against 1.0 for the caption list, with the usual fusion constant of 60. An exact word can move a photo up by a couple of dozen places, and a top keyword hit that the embedding ranked poorly can still reach the first page. A clearly better description stays ahead of a loose keyword match.
+A search is a hybrid of two lists. One list is the caption's meaning: cosine similarity between the query and each caption embedding, from Ollama on `127.0.0.1`. The other list is the words themselves. SQLite FTS5 BM25 searches separate fields, and a match in a name or a place counts more than the same word inside a long caption:
+
+| Field | What it holds | Weight |
+|---|---|---|
+| persons | Face names from Photos | 10 |
+| place | City, region, country | 8 |
+| capture | screenshot, receipt, document, whiteboard, meme | 6 |
+| albums | Album names | 5 |
+| dates | Year, month name, season | 4 |
+| scene | food, nature, city, travel, pets, events, other | 4 |
+| people | People count, pose, and energy | 3 |
+| text | Labels, title, notes, keywords, and the rest of the stored document | 2 |
+| description | The Gemma caption, including any text it read in the picture | 1 |
+
+The tokenizer is porter with unicode61, and 2- and 3-character prefixes are indexed, so a short stem can still find a word. The two lists are fused with reciprocal rank (`k = 60`).
+
+Exact text outranks a merely similar picture. A photo that contains every query word, or a quoted phrase, is placed in a tier above photos that only match the meaning. Inside that tier, keyword rank weighs 1.15 and the caption cosine weighs 0.85. Quoted phrases have to match in order: `"keep out"` does not match "keep the dog out". When the keyword list has fewer than five hits and none of them contain every term, the cosine weighs 1.0 and keywords weigh 0.45, so meaning is the fallback.
+
+A few words are understood without a model, by looking at values already in the library. A year, month, or season (`summer`, `fall`, `August`, `2023`) limits the results to that date when any photo falls in it. A token that equals a stored place name or face name does the same for place and person. If that limit would match nothing, it is dropped and the words are searched normally. Words that are not a date or a known name stay in both the keyword search and the meaning search. `"beach 2023"` embeds as `beach` and keeps photos from 2023. `"Mom in Paris"` keeps photos of Mom in Paris when those names are in the library.
+
+The page does not add controls for this. In the photo viewer, matched words are marked in the caption.
+
+If the library was indexed before this keyword table existed, the next time the app opens the database it rebuilds the keyword index from the stored caption, place, albums, names, labels, dates, and feature rows. That does not caption anything and does not call Ollama. To run it yourself:
+
+```bash
+python index.py --search-text
+```
 
 Image vectors are not mixed in. Direct image embeddings from this model were the weak results this pipeline replaces, and text-to-image cosine sits on a lower scale than caption cosine, so a blend would need a calibration set we do not have. The vision model already looks at the picture when it writes the caption.
 
-The page does not show scores. A text query is ordered by the fusion score. `similarity` in the JSON is the caption cosine, and `score` is the value used for ordering: the fusion score, then any boost below when those query params are set. A category with an empty query does not call the embedder. It sorts by aesthetic score, then keeper score.
+The page does not show scores. A text query is ordered by the hybrid score above. `similarity` in the JSON is the caption cosine, and `score` is the value used for ordering: the tier and the fusion, then any feature boost below when those query params are set. A category with an empty query does not call the embedder. It sorts by aesthetic score, then keeper score.
 
 ### Filters
 

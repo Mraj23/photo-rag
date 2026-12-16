@@ -486,43 +486,21 @@ def search(
         }
     if view is not None:
         pool = [item for item in index.meta if ranking.in_view(item, view)]
-        by_uuid = {item["uuid"]: i for i, item in enumerate(index.meta)}
         if not pool:
             return {"total": 0, "excluded": 0, "view": view, "results": []}
-        try:
-            query = get_embedder().text(text)
-        except RuntimeError as exc:
-            raise HTTPException(503, str(exc)) from None
-        matrix = index.matrix[[by_uuid[item["uuid"]] for item in pool]]
-        scores = matrix @ query
-        keywords = ranking.keyword_uuids(text)
-        fused = ranking.fuse(scores, pool, keywords, len(pool))
+        fused = _hybrid(index, pool, text, len(pool))
         return {"total": len(pool), "excluded": 0, "view": view, "results": fused[:k]}
     filters = _filters_from(
         min_aesthetic, min_technical, min_keeper,
         scene, people, pose, energy, capture, wallpaper,
     )
     meta, excluded = ranking.apply_filters(index.meta, filters)
-    # The matrix follows the unfiltered index. Rebuild it from the kept rows
-    # so a hard filter cannot rank a photo that was removed.
-    by_uuid = {item["uuid"]: i for i, item in enumerate(index.meta)}
-    if meta:
-        matrix = index.matrix[[by_uuid[item["uuid"]] for item in meta]]
-    else:
-        matrix = index.matrix[:0]
     n = len(meta)
     if n == 0:
         return {"total": 0, "excluded": excluded, "results": []}
-    try:
-        query = get_embedder().text(text)
-    except RuntimeError as exc:
-        # Same message the indexer raises. A generic 500 hides it from the page.
-        raise HTTPException(503, str(exc)) from None
-    scores = matrix @ query
     # Keyword lookup hits SQLite and does not touch the in-memory matrix, so a
     # caption run can commit rows without blocking this request.
-    keywords = ranking.keyword_uuids(text)
-    fused = ranking.fuse(scores, meta, keywords, n)
+    fused = _hybrid(index, meta, text, n)
     boosts = _boosts_from(boost_aesthetic, boost_technical, boost_keeper)
     ranked = ranking.apply_boosts(fused, boosts)[:k]
     return {
@@ -540,15 +518,20 @@ def _ranked_in_view(index, view, text):
         return chosen
     if not chosen:
         return []
+    return _hybrid(index, chosen, text, len(chosen))
+
+
+def _hybrid(index, meta, text, limit):
+    """Caption cosine plus the field-weighted keyword index."""
+    parsed = ranking.prepare(text)
     by_uuid = {item["uuid"]: i for i, item in enumerate(index.meta)}
     try:
-        query = get_embedder().text(text)
+        query = get_embedder().text(parsed.embed_text)
     except RuntimeError as exc:
         raise HTTPException(503, str(exc)) from None
-    matrix = index.matrix[[by_uuid[item["uuid"]] for item in chosen]]
+    matrix = index.matrix[[by_uuid[item["uuid"]] for item in meta]]
     scores = matrix @ query
-    keywords = ranking.keyword_uuids(text)
-    return ranking.fuse(scores, chosen, keywords, len(chosen))
+    return ranking.rank(scores, meta, parsed, limit)
 
 
 @app.get("/api/map")
