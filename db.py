@@ -65,6 +65,8 @@ CREATE INDEX IF NOT EXISTS photo_features_by_category
 # Columns added after the first release. CREATE TABLE IF NOT EXISTS will not
 # add them to a database that already has `photos`, so connect() alters those.
 _ADDED_COLUMNS = (
+    ("lat", "REAL"),
+    ("lon", "REAL"),
     ("description", "TEXT"),
     ("caption_model", "TEXT"),
     ("place", "TEXT"),

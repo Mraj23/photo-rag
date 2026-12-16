@@ -41,7 +41,7 @@ class VectorIndex:
     def load(self):
         conn = db.connect()
         rows = conn.execute(
-            "SELECT uuid, date_taken, labels, path, embedding, description, place, persons "
+            "SELECT uuid, date_taken, labels, path, embedding, description, place, persons, lat, lon "
             "FROM photos"
         ).fetchall()
         feature_rows = conn.execute(
@@ -66,13 +66,14 @@ class VectorIndex:
         self.meta = []
         self.paths = {}
         vectors = []
-        for uuid, taken, labels, path, embedding, description, place, persons in rows:
+        for uuid, taken, labels, path, embedding, description, place, persons, lat, lon in rows:
             try:
                 people = json.loads(persons or "[]")
             except (TypeError, json.JSONDecodeError):
                 people = []
             if not isinstance(people, list):
                 people = []
+            lat, lon = index_mod.clean_coordinates(lat, lon)
             self.meta.append({
                 "uuid": uuid,
                 "date": taken,
@@ -80,6 +81,8 @@ class VectorIndex:
                 "description": description,
                 "place": place,
                 "persons": [name for name in people if isinstance(name, str)],
+                "lat": lat,
+                "lon": lon,
                 "features": by_photo.get(uuid, {}),
             })
             self.paths[uuid] = path
@@ -526,6 +529,52 @@ def search(
         "total": n,
         "excluded": excluded,
         "results": ranked,
+    }
+
+
+def _ranked_in_view(index, view, text):
+    """Photos in a category, best first. A text query uses the default fusion."""
+    chosen = [item for item in index.meta if ranking.in_view(item, view)]
+    if not text:
+        chosen.sort(key=ranking.browse_key)
+        return chosen
+    if not chosen:
+        return []
+    by_uuid = {item["uuid"]: i for i, item in enumerate(index.meta)}
+    try:
+        query = get_embedder().text(text)
+    except RuntimeError as exc:
+        raise HTTPException(503, str(exc)) from None
+    matrix = index.matrix[[by_uuid[item["uuid"]] for item in chosen]]
+    scores = matrix @ query
+    keywords = ranking.keyword_uuids(text)
+    return ranking.fuse(scores, chosen, keywords, len(chosen))
+
+
+@app.get("/api/map")
+def photo_map(
+    q: str | None = Query(default=None, max_length=200),
+    view: str = Query(default="all"),
+):
+    """Photos to plot. Results are only those with a real GPS point."""
+    if view not in ranking.VIEWS:
+        raise HTTPException(422, "view must be one of " + ", ".join(ranking.VIEWS))
+    index = get_index()
+    index.refresh_if_changed()
+    text = (q or "").strip()
+    chosen = _ranked_in_view(index, view, text)
+    located = [
+        item for item in chosen
+        if item.get("lat") is not None and item.get("lon") is not None
+    ]
+    return {
+        "total": len(chosen),
+        "located": len(located),
+        "view": view,
+        "results": [
+            {**_public_hit(item), "lat": item["lat"], "lon": item["lon"]}
+            for item in located
+        ],
     }
 
 

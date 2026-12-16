@@ -26,6 +26,8 @@ def _insert(
     document=None,
     place=None,
     persons="[]",
+    lat=None,
+    lon=None,
 ):
     conn = db.connect()
     try:
@@ -34,7 +36,7 @@ def _insert(
                 uuid, path, is_derivative, date_taken, date_modified, lat, lon, labels,
                 model, embedding, indexed_at, description, place, persons, document
             ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (uuid, path, 0, date, date, None, None, labels, "test-model",
+            (uuid, path, 0, date, date, lat, lon, labels, "test-model",
              np.asarray(vec, dtype=np.float32).tobytes(), date,
              description, place, persons, document),
         )
@@ -71,6 +73,8 @@ def test_search_validation(client):
     assert client.get("/api/search", params={"q": ""}).status_code == 422
     assert client.get("/api/search", params={"q": "a", "k": 501}).status_code == 422
     assert client.get("/api/search", params={"view": "nope"}).status_code == 422
+    assert client.get("/api/search", params={"view": "wallpapers"}).status_code == 422
+    assert client.get("/api/map", params={"view": "wallpapers"}).status_code == 422
 
 
 def test_view_browse_is_best_first_and_hides_screenshots(client):
@@ -105,6 +109,39 @@ def test_view_browse_is_best_first_and_hides_screenshots(client):
 
     docs = client.get("/api/search", params={"view": "captures"}).json()
     assert [hit["uuid"] for hit in docs["results"]] == ["shot"]
+
+
+def test_map_plots_real_coordinates_and_hides_sentinels(client):
+    import server
+
+    _insert("sf", _unit(0), description="bridge", lat=37.78, lon=-122.42, place="San Francisco")
+    _insert("paris", _unit(1), description="seine", lat=48.86, lon=2.35, place="Paris")
+    _insert("none", _unit(2), description="indoors")
+    _insert("nullisland", _unit(3), description="sentinel", lat=0, lon=0)
+    _insert("corner", _unit(4), description="other sentinel", lat=-180, lon=-180)
+    _insert("equator", _unit(5), description="gulf coast", lat=0, lon=9.5)
+    _insert("receipt", _unit(6), description="receipt", lat=51.5, lon=-0.12)
+    conn = db.connect()
+    try:
+        db.upsert_feature(conn, "receipt", "capture", "test", category="receipt", flag=1)
+        db.upsert_feature(conn, "sf", "capture", "test", category="none", flag=0)
+        conn.commit()
+    finally:
+        conn.close()
+    db.VERSION_FILE.write_text("v-map")
+
+    body = client.get("/api/map", params={"view": "all"}).json()
+    plotted = {hit["uuid"]: (hit["lat"], hit["lon"]) for hit in body["results"]}
+    assert set(plotted) == {"sf", "paris", "equator"}
+    assert abs(plotted["sf"][0] - 37.78) < 1e-6
+    assert abs(plotted["sf"][1] - -122.42) < 1e-6
+    assert body["located"] == 3
+    assert body["total"] == 6
+    assert server._embedder is None
+
+    docs = client.get("/api/map", params={"view": "captures"}).json()
+    assert [hit["uuid"] for hit in docs["results"]] == ["receipt"]
+    assert docs["total"] == 1
 
 
 def test_search_ranks_by_cosine_and_stats(client, monkeypatch):
@@ -339,15 +376,21 @@ def test_static_and_thumbs_mounts(client):
     assert 'id="viewerCaption"' in page.text
     assert "photo.description" in page.text
     assert "Best shots" in page.text
-    assert "Wallpapers" in page.text
+    assert "Wallpapers" not in page.text
     assert "Screenshots" in page.text
     assert 'data-view="scenery"' in page.text
+    assert 'data-pane="map"' in page.text
+    assert "ne_110m_countries.geojson" in page.text
     assert "boost_aesthetic" not in page.text
     assert "columns:" in page.text
-    assert "height: auto" in page.text
+    assert ".tile img { display: block; width: 100%; height: auto; }" in page.text
     assert "aspect-ratio: 1" not in page.text
-    assert "object-fit: cover" not in page.text
+    assert "openstreetmap" not in page.text
+    assert "cdn." not in page.text
     assert 'id="indexBtn"' in page.text
+    world = client.get("/ne_110m_countries.geojson")
+    assert world.status_code == 200
+    assert "FeatureCollection" in world.text
 
 
 def _wait_index(client, timeout=10):
