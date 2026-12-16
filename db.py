@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -106,6 +107,7 @@ def connect() -> sqlite3.Connection:
     conn.executescript(SCHEMA)
     _migrate(conn)
     conn.executescript(FEATURES_SCHEMA)
+    conn.executescript(APP_SCHEMA)
     if ensure_fts(conn):
         conn.commit()
     return conn
@@ -140,6 +142,67 @@ def ensure_fts(conn: sqlite3.Connection) -> bool:
     from search import backfill_fts
     backfill_fts(conn)
     return True
+
+
+APP_SCHEMA = """
+CREATE TABLE IF NOT EXISTS app_state (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"""
+
+# Used when no caption has been timed yet. gemma3:4b is a few seconds a photo.
+DEFAULT_CAPTION_SECONDS = 6.0
+
+
+def app_get(conn: sqlite3.Connection, key: str):
+    row = conn.execute("SELECT value FROM app_state WHERE key = ?", (key,)).fetchone()
+    return None if row is None else row[0]
+
+
+def app_set(conn: sqlite3.Connection, key: str, value: str):
+    conn.execute(
+        "INSERT INTO app_state (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, value),
+    )
+
+
+def note_caption_seconds(seconds: float):
+    """Keep the last 20 caption times. The preview uses their mean."""
+    conn = connect()
+    try:
+        raw = app_get(conn, "caption_seconds")
+        try:
+            values = json.loads(raw) if raw else []
+        except json.JSONDecodeError:
+            values = []
+        if not isinstance(values, list):
+            values = []
+        values.append(round(float(seconds), 3))
+        app_set(conn, "caption_seconds", json.dumps(values[-20:]))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def caption_average() -> tuple[float, bool]:
+    """(seconds per photo, measured). The default is used until a caption is timed."""
+    conn = connect()
+    try:
+        raw = app_get(conn, "caption_seconds")
+    finally:
+        conn.close()
+    try:
+        values = json.loads(raw) if raw else []
+    except json.JSONDecodeError:
+        values = []
+    if not isinstance(values, list) or not values:
+        return DEFAULT_CAPTION_SECONDS, False
+    nums = [float(v) for v in values if isinstance(v, (int, float))]
+    if not nums:
+        return DEFAULT_CAPTION_SECONDS, False
+    return sum(nums) / len(nums), True
 
 
 def upsert_fts(conn: sqlite3.Connection, uuid: str, document: str | None = None, **fields) -> bool:

@@ -380,6 +380,9 @@ def test_static_and_thumbs_mounts(client):
     assert "Screenshots" in page.text
     assert 'data-view="scenery"' in page.text
     assert 'data-pane="map"' in page.text
+    assert "Skip photos already captioned" in page.text
+    assert "Max photos" in page.text
+    assert 'id="indexCancel"' in page.text
     assert "ne_110m_countries.geojson" in page.text
     assert 'createElement("mark")' in page.text
     assert "boost_aesthetic" not in page.text
@@ -520,6 +523,69 @@ def test_post_index_rejects_overlapping_runs(client, monkeypatch):
     assert done["error"] is None
     assert "2 captioned" in done["summary"]
     assert done["progress"] is None
+
+
+def test_index_settings_preview_and_cancel(client, library, tmp_path, monkeypatch):
+    import threading
+    import time
+    import index
+    from tests.conftest import FakePhoto
+
+    library.photos_list.extend([
+        FakePhoto("fav", write_jpeg(tmp_path / "fav.jpg"), favorite=True, albums=["Trip"]),
+        FakePhoto("other", write_jpeg(tmp_path / "other.jpg"), albums=["Other"]),
+    ])
+    catalog = client.get("/api/library").json()
+    assert catalog["available"] is True
+    assert catalog["favorites"] == 1
+    names = {item["name"]: item["count"] for item in catalog["albums"]}
+    assert names["Trip"] == 1 and names["Other"] == 1
+
+    preview = client.post("/api/index/preview", json={
+        "source": "favorites", "limit": 200, "order": "newest", "skip_existing": True,
+    })
+    assert preview.status_code == 200
+    body = preview.json()
+    assert body["count"] == 1
+    assert body["will_caption"] == 1
+    assert body["measured"] is False
+    assert body["model"] == "gemma3:4b"
+    assert body["minutes"] == round(body["will_caption"] * body["seconds_each"] / 60, 1)
+
+    monkeypatch.setattr(index, "main", lambda argv=None, on_progress=None: {
+        "busy": False, "seen": 1, "captioned": 1, "reembedded": 0, "scored": 0,
+        "failed": 0, "removed": 0, "unavailable": 0,
+    })
+    saved = client.post("/api/index", json={
+        "source": "albums", "albums": ["Trip"], "limit": 50, "order": "oldest",
+        "skip_existing": True, "include_screenshots": False, "since": "", "until": "", "folder": "",
+    })
+    assert saved.status_code == 202
+    _wait_index(client)
+    settings = client.get("/api/index/settings").json()
+    assert settings["source"] == "albums"
+    assert settings["albums"] == ["Trip"]
+    assert settings["limit"] == 50
+    assert settings["skip_existing"] is True
+
+    started = threading.Event()
+
+    def block(argv=None, on_progress=None):
+        started.set()
+        while not index._cancel.is_set():
+            time.sleep(0.01)
+        return {
+            "busy": False, "seen": 1, "captioned": 0, "reembedded": 0, "scored": 0,
+            "failed": 0, "removed": 0, "unavailable": 0, "cancelled": True,
+        }
+
+    monkeypatch.setattr(index, "main", block)
+    assert client.post("/api/index", json={"source": "library", "limit": 10}).status_code == 202
+    assert started.wait(5)
+    assert client.post("/api/index/cancel").status_code == 200
+    stopped = _wait_index(client)
+    assert stopped["state"] == "cancelled"
+    assert client.post("/api/index/cancel").status_code == 409
 
 
 def test_post_index_rejects_lock_held_by_cli(client, tmp_path):

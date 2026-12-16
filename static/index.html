@@ -132,7 +132,7 @@
   .tile:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
   .empty { max-width: 420px; margin: 48px auto 0; text-align: center; color: var(--muted); }
   .empty p { margin: 0 0 8px; }
-  dialog {
+  #viewer {
     border: 0;
     padding: 0;
     width: min(880px, 94vw);
@@ -157,7 +157,36 @@
     color: var(--ink);
     cursor: pointer;
   }
-  dialog img { display: block; width: 100%; max-height: 72vh; object-fit: contain; background: #111; }
+  #viewer img { display: block; width: 100%; max-height: 72vh; object-fit: contain; background: #111; }
+  #indexPanel {
+    border: 0;
+    padding: 0;
+    width: min(440px, 94vw);
+    border-radius: 16px;
+    background: var(--card);
+    color: var(--ink);
+    box-shadow: var(--shadow);
+  }
+  .panel { padding: 18px 18px 16px; }
+  .panel-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+  .panel-head h2 { margin: 0; font-size: 16px; font-weight: 600; }
+  .panel fieldset { border: 0; margin: 0 0 12px; padding: 0; display: flex; flex-wrap: wrap; gap: 8px 14px; }
+  .panel legend { font-size: 13px; color: var(--muted); margin-bottom: 6px; width: 100%; }
+  .panel label { display: flex; align-items: center; gap: 8px; font-size: 14px; }
+  .album-list { max-height: 160px; overflow: auto; margin: 0 0 12px; display: grid; gap: 6px; }
+  .folder-field, .dates, .limit-row { display: flex; gap: 10px; margin: 0 0 12px; align-items: center; }
+  .panel input[type="text"], .panel input[type="date"], .panel input[type="number"], .panel select {
+    font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line);
+    border-radius: 8px; padding: 6px 8px;
+  }
+  .folder-field input { flex: 1; }
+  .preview { margin: 4px 0 12px; color: var(--muted); font-size: 13px; min-height: 1.2em; }
+  .start {
+    font: inherit; color: #fff; background: var(--ink); border: 0; border-radius: 999px;
+    padding: 8px 16px; cursor: pointer;
+  }
+  .bar { height: 6px; border-radius: 999px; background: var(--pill); overflow: hidden; margin: 8px 0 12px; }
+  .bar > div { height: 100%; width: 0; background: var(--ink); }
   .caption { margin: 0; padding: 16px 18px 0; font-size: 15px; }
   mark { background: #f3e6b3; color: inherit; border-radius: 2px; padding: 0 1px; }
   .details { margin: 0; padding: 6px 18px 16px; color: var(--muted); font-size: 13px; }
@@ -287,6 +316,49 @@
     </div>
   </div>
 </div>
+<dialog id="indexPanel">
+  <form class="panel" id="indexForm">
+    <div class="panel-head">
+      <h2>Index</h2>
+      <button type="button" class="quiet" id="indexClose">Close</button>
+    </div>
+    <div id="indexSetup">
+      <fieldset>
+        <legend>What to index</legend>
+        <label><input type="radio" name="source" value="favorites" checked> Favorites</label>
+        <label><input type="radio" name="source" value="albums"> Albums</label>
+        <label><input type="radio" name="source" value="folder"> A folder</label>
+      </fieldset>
+      <div class="album-list" id="albumList" hidden></div>
+      <label class="folder-field" id="folderField" hidden>Folder
+        <input id="folderPath" type="text" placeholder="/Users/me/Pictures" autocomplete="off">
+      </label>
+      <div class="dates">
+        <label>From <input id="since" type="date"></label>
+        <label>To <input id="until" type="date"></label>
+      </div>
+      <div class="limit-row">
+        <label>Max photos <input id="photoLimit" type="number" min="1" max="100000" value="200"></label>
+        <label>Order
+          <select id="order">
+            <option value="newest">Newest first</option>
+            <option value="oldest">Oldest first</option>
+            <option value="random">Random</option>
+          </select>
+        </label>
+      </div>
+      <label><input id="includeShots" type="checkbox"> Include screenshots</label>
+      <label><input id="skipExisting" type="checkbox" checked> Skip photos already captioned</label>
+      <p class="preview" id="indexPreview"></p>
+      <button type="submit" class="start" id="indexStart">Start</button>
+    </div>
+    <div id="indexRun" hidden>
+      <div class="bar"><div id="indexBar"></div></div>
+      <p class="preview" id="indexProgressText"></p>
+      <button type="button" class="start" id="indexCancel">Cancel</button>
+    </div>
+  </form>
+</dialog>
 <dialog id="viewer">
   <div class="frame">
     <button type="button" class="close" id="closeViewer" aria-label="Close">×</button>
@@ -408,6 +480,7 @@
     if (status.state === "running") {
       indexing = true;
       updateIndexButton();
+      paintRun(status);
       const progress = status.progress;
       indexStatusEl.textContent = progress && progress.total
         ? `${Number(progress.done).toLocaleString()} / ${Number(progress.total).toLocaleString()}`
@@ -423,34 +496,190 @@
     const wasRunning = indexing;
     indexing = false;
     updateIndexButton();
+    paintRun(status);
     if (status.state === "succeeded") indexStatusEl.textContent = "Index updated";
+    else if (status.state === "cancelled") indexStatusEl.textContent = "Indexing stopped";
     else if (status.state === "failed") indexStatusEl.textContent = status.error || "Indexing failed";
     else if (wasRunning) indexStatusEl.textContent = "";
     if (wasRunning) await refresh();
   }
 
-  indexBtn.addEventListener("click", async () => {
-    if (indexing) return;
-    indexing = true;
-    updateIndexButton();
-    indexStatusEl.textContent = "Starting…";
+  const indexPanel = document.getElementById("indexPanel");
+  const indexSetup = document.getElementById("indexSetup");
+  const indexRun = document.getElementById("indexRun");
+  const indexPreview = document.getElementById("indexPreview");
+  const albumList = document.getElementById("albumList");
+  const folderField = document.getElementById("folderField");
+  let previewTimer = null;
+
+  function sourceValue() {
+    const picked = document.querySelector('input[name="source"]:checked');
+    return picked ? picked.value : "favorites";
+  }
+
+  function currentSettings() {
+    return {
+      source: sourceValue(),
+      albums: [...albumList.querySelectorAll('input[type="checkbox"]:checked')].map(box => box.value),
+      folder: document.getElementById("folderPath").value.trim(),
+      since: document.getElementById("since").value,
+      until: document.getElementById("until").value,
+      limit: Number(document.getElementById("photoLimit").value) || 200,
+      order: document.getElementById("order").value,
+      include_screenshots: document.getElementById("includeShots").checked,
+      skip_existing: document.getElementById("skipExisting").checked,
+    };
+  }
+
+  function applySettings(settings) {
+    const source = settings.source || "favorites";
+    for (const input of document.querySelectorAll('input[name="source"]')) {
+      input.checked = input.value === source;
+    }
+    document.getElementById("folderPath").value = settings.folder || "";
+    document.getElementById("since").value = settings.since || "";
+    document.getElementById("until").value = settings.until || "";
+    document.getElementById("photoLimit").value = settings.limit || 200;
+    document.getElementById("order").value = settings.order || "newest";
+    document.getElementById("includeShots").checked = !!settings.include_screenshots;
+    document.getElementById("skipExisting").checked = settings.skip_existing !== false;
+    for (const box of albumList.querySelectorAll('input[type="checkbox"]')) {
+      box.checked = (settings.albums || []).includes(box.value);
+    }
+    showSource();
+  }
+
+  function showSource() {
+    const source = sourceValue();
+    albumList.hidden = source !== "albums";
+    folderField.hidden = source !== "folder";
+  }
+
+  function formatSpan(seconds) {
+    if (seconds == null || Number.isNaN(seconds)) return "—";
+    const whole = Math.max(0, Math.round(seconds));
+    if (whole < 60) return `${whole}s`;
+    const minutes = Math.round(whole / 60);
+    if (minutes < 60) return `${minutes} min`;
+    const hours = Math.floor(minutes / 60);
+    return `${hours} h ${minutes % 60} min`;
+  }
+
+  function paintRun(status) {
+    const running = status && status.state === "running";
+    indexSetup.hidden = running;
+    indexRun.hidden = !running;
+    if (!running) return;
+    const progress = status.progress || {};
+    const done = Number(progress.done) || 0;
+    const total = Number(progress.total) || 0;
+    document.getElementById("indexBar").style.width = total ? `${Math.min(100, done / total * 100)}%` : "0";
+    document.getElementById("indexProgressText").textContent = total
+      ? `${done.toLocaleString()} / ${total.toLocaleString()} · ${formatSpan(status.elapsed)} elapsed · about ${formatSpan(status.eta)} left`
+      : "Indexing…";
+  }
+
+  async function loadIndexChoices(settings) {
+    let body = { available: false, favorites: 0, albums: [] };
     try {
-      const response = await fetch("/api/index", { method: "POST" });
+      const response = await fetch("/api/library");
+      if (response.ok) body = await response.json();
+    } catch (err) { /* the folder option still works */ }
+    albumList.replaceChildren(...(body.albums || []).map(album => {
+      const label = document.createElement("label");
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.value = album.name;
+      if ((settings.albums || []).includes(album.name)) box.checked = true;
+      label.append(box, document.createTextNode(` ${album.name} (${Number(album.count).toLocaleString()})`));
+      return label;
+    }));
+    if (!(body.albums || []).length) {
+      const note = document.createElement("p");
+      note.className = "preview";
+      note.textContent = body.available ? "No albums in the library." : "Photos library isn't available here. A folder still works.";
+      albumList.append(note);
+    }
+  }
+
+  async function refreshPreview() {
+    const settings = currentSettings();
+    indexPreview.textContent = "Counting…";
+    try {
+      const response = await fetch("/api/index/preview", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(settings),
+      });
+      const body = await response.json();
+      if (!response.ok) throw new Error(body.detail || `Server returned ${response.status}`);
+      const noun = body.count === 1 ? "photo matches" : "photos match";
+      if (!body.will_caption) {
+        indexPreview.textContent = `${Number(body.count).toLocaleString()} ${noun}, nothing new to caption.`;
+        return;
+      }
+      const minutes = body.minutes < 1 ? "less than a minute" : `about ${body.minutes} min`;
+      indexPreview.textContent = `${Number(body.count).toLocaleString()} ${noun}, ${minutes} with ${body.model}.`;
+    } catch (e) {
+      indexPreview.textContent = e.message;
+    }
+  }
+
+  function schedulePreview() {
+    clearTimeout(previewTimer);
+    previewTimer = setTimeout(refreshPreview, 300);
+  }
+
+  async function openIndexPanel() {
+    let settings = {
+      source: "favorites", albums: [], folder: "", since: "", until: "",
+      limit: 200, order: "newest", include_screenshots: false, skip_existing: true,
+    };
+    try {
+      const response = await fetch("/api/index/settings");
+      if (response.ok) settings = await response.json();
+    } catch (err) { /* defaults */ }
+    await loadIndexChoices(settings);
+    applySettings(settings);
+    const status = await fetch("/api/index/status").then(r => r.json()).catch(() => ({ state: "idle" }));
+    paintRun(status);
+    if (status.state !== "running") refreshPreview();
+    if (!indexPanel.open) indexPanel.showModal();
+  }
+
+  indexBtn.addEventListener("click", () => { openIndexPanel(); });
+  document.getElementById("indexClose").addEventListener("click", () => indexPanel.close());
+  document.getElementById("indexForm").addEventListener("submit", async event => {
+    event.preventDefault();
+    const settings = currentSettings();
+    indexPreview.textContent = "Starting…";
+    try {
+      const response = await fetch("/api/index", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(settings),
+      });
+      const body = await response.json().catch(() => ({}));
       if (response.status === 409) {
-        indexing = false;
-        updateIndexButton();
-        indexStatusEl.textContent = "Already indexing.";
+        indexPreview.textContent = "Already indexing.";
         await watchIndex({ preserve: true });
         return;
       }
-      if (!response.ok) throw new Error(`Server returned ${response.status}`);
+      if (!response.ok) throw new Error(body.detail || `Server returned ${response.status}`);
+      indexing = true;
+      updateIndexButton();
+      paintRun(body);
       await watchIndex();
     } catch (e) {
-      indexing = false;
-      updateIndexButton();
-      indexStatusEl.textContent = "Indexing failed.";
+      indexPreview.textContent = e.message;
     }
   });
+  document.getElementById("indexCancel").addEventListener("click", async () => {
+    await fetch("/api/index/cancel", { method: "POST" });
+    await watchIndex();
+  });
+  document.getElementById("indexForm").addEventListener("change", () => { showSource(); schedulePreview(); });
+  document.getElementById("indexForm").addEventListener("input", schedulePreview);
 
   async function load() {
     const mine = ++seq;

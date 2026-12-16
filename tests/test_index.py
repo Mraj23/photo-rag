@@ -833,6 +833,47 @@ def test_search_text_flag_does_not_call_ollama(ollama, tmp_path, capsys):
     assert "summer" in row[1]
 
 
+def test_selection_favorites_dates_limit_and_screenshots(library, tmp_path):
+    from datetime import datetime, timezone
+    library.photos_list.extend([
+        FakePhoto("old", write_jpeg(tmp_path / "old.jpg"), date=datetime(2019, 1, 1, tzinfo=timezone.utc), favorite=True),
+        FakePhoto("new", write_jpeg(tmp_path / "new.jpg"), date=datetime(2024, 5, 1, tzinfo=timezone.utc), favorite=True),
+        FakePhoto("shot", write_jpeg(tmp_path / "shot.jpg"), date=datetime(2024, 8, 1, tzinfo=timezone.utc), screenshot=True, favorite=True),
+        FakePhoto("plain", write_jpeg(tmp_path / "plain.jpg"), date=datetime(2024, 6, 1, tzinfo=timezone.utc)),
+    ])
+    newest = index.collect_photos(index.parser().parse_args(["--favorites", "--limit", "1", "--order", "newest"]))
+    assert [photo.uuid for photo in newest] == ["new"]
+    dated = index.collect_photos(index.parser().parse_args(["--since", "2024-01-01", "--until", "2024-06-30"]))
+    assert {photo.uuid for photo in dated} == {"new", "plain"}
+    with_shots = index.collect_photos(index.parser().parse_args(["--favorites", "--include-screenshots", "--order", "oldest"]))
+    assert [photo.uuid for photo in with_shots] == ["old", "new", "shot"]
+
+
+def test_folder_index_reads_files_and_skips_existing(ollama, tmp_path):
+    from datetime import datetime, timezone
+    folder = tmp_path / "pics"
+    folder.mkdir()
+    older = write_jpeg(folder / "older.jpg", color=(1, 2, 3))
+    newer = write_jpeg(folder / "newer.png", color=(4, 5, 6))
+    write_jpeg(folder / "notes.txt".replace("notes.txt", "skip.txt"), color=(0, 0, 0))
+    (folder / "skip.txt").write_text("nope")
+    os_utime = __import__("os").utime
+    os_utime(older, (1_600_000_000, 1_600_000_000))
+    os_utime(newer, (1_700_000_000, 1_700_000_000))
+    index.main(["--folder", str(folder), "--limit", "1", "--order", "newest"])
+    rows = _rows()
+    assert len(rows) == 1
+    assert rows[0][11].startswith("Test caption ")
+    calls = len(ollama)
+    indexed_at = _rows()[0][10]
+    index.main(["--folder", str(folder), "--limit", "1", "--order", "newest", "--skip-existing"])
+    assert len(ollama) == calls
+    assert len(_rows()) == 1
+    assert _rows()[0][10] == indexed_at
+    taken = index.read_exif(older)[0]
+    assert taken is None or isinstance(taken, datetime)
+
+
 def test_locations_flag_does_not_index_a_new_photo(ollama, library, tmp_path):
     library.photos_list.append(
         FakePhoto("fresh", write_jpeg(tmp_path / "fresh.jpg"), location=(48.8, 2.3))

@@ -340,25 +340,32 @@ The page is a search box, category pills, and a masonry grid. **Photos** and **M
 
 Indexing is on demand. Nothing runs on a timer.
 
-With the server up, use **Index**. The button calls `POST /api/index`, stays disabled while the job runs, and polls `GET /api/index/status` until the job succeeds or fails. While the job runs, the status line shows how many photos are done. It then reloads the category you are viewing.
+With the server up, **Index** opens a small panel. Choose Favorites, one or more albums, or a folder of images on disk. Optional limits are a date range, a maximum number of photos (the panel defaults to 200), whether screenshots are included, and whether photos that already have a caption are skipped (on by default). When a maximum cuts the set, order them newest first, oldest first, or at random. The panel shows how many photos match and a time estimate for `gemma3:4b`, from the average of the last 20 captions, or 6 seconds each until one has been timed. The last settings are remembered.
 
-`POST /api/index` returns as soon as the run has been accepted. The body may be empty. An optional album limits the run, either as JSON (`{"album": "Favorites"}`) or as a query parameter (`?album=Favorites`). Omit it to index the whole library. The response is `202 Accepted` when a run starts, and `409 Conflict` with `{"detail": "An index job is already running"}` when one is already in progress.
+Starting the run returns immediately. A progress bar shows done and total, elapsed time, and an estimate of what's left. **Cancel** stops after the current photo. Closing the page does not stop the run; open it again and the bar is still there. Nothing starts on a timer.
+
+The same choices are flags: `--album` (repeat it for more than one), `--folder`, `--favorites`, `--since`, `--until`, `--limit`, `--order`, and `--skip-existing`. Add `--include-screenshots` to keep screenshots. Without these flags, `python index.py` still walks the whole library.
+
+`POST /api/index` returns as soon as the run has been accepted. The body may be empty, which indexes the whole library. A JSON body can be the panel settings (`{"source": "favorites", "limit": 200, "skip_existing": true}`) or the older `{"album": "Favorites"}`. An album query parameter (`?album=Favorites`) still works. The response is `202 Accepted` when a run starts, and `409 Conflict` with `{"detail": "An index job is already running"}` when one is already in progress. `POST /api/index/cancel` asks the run to stop.
 
 `GET /api/index/status` describes the latest job. The same object is on `GET /api/stats` as `index`:
 
 | Field | Meaning |
 |---|---|
-| `state` | `idle`, `running`, `succeeded`, or `failed` |
+| `state` | `idle`, `running`, `succeeded`, `cancelled`, or `failed` |
 | `started_at`, `finished_at` | UTC timestamps, or null |
-| `album` | The album for this run, or null for the whole library |
+| `album` | The album, folder, or Favorites label for this run, or null for the whole library |
 | `summary` | Counts from the run, once it finishes |
 | `error` | The last error, when the run failed |
 | `progress` | While running, `{done, total, uuid, seconds}` for the latest photo. Otherwise null |
+| `elapsed`, `eta` | Seconds since the run started, and an estimate for the photos still to go, while it is running |
 
 The CLI is the same indexer:
 
 ```bash
-python index.py --album "Favorites"
+python index.py --favorites --limit 200 --skip-existing
+python index.py --album "Vacation" --album "Family" --since 2023-01-01
+python index.py --folder ~/Pictures/Scans --limit 50 --order newest
 python index.py
 PHOTOSEARCH_CAPTION_MODEL=gemma3:12b python index.py
 python index.py --caption-model gemma3:27b

@@ -5,9 +5,12 @@ import json
 import os
 import re
 import sys
+import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from functools import cached_property
+from pathlib import Path
 
 import osxphotos
 
@@ -24,6 +27,8 @@ THUMB_PX = 480
 # photo would reload on every query during a long run; every few photos is
 # enough for new captions to show up before the run finishes.
 PUBLISH_EVERY = 10
+_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".heic", ".png"}
+_cancel = threading.Event()
 _MONTHS = (
     "January", "February", "March", "April", "May", "June",
     "July", "August", "September", "October", "November", "December",
@@ -290,9 +295,17 @@ def lock_held():
         lock.close()
 
 
-def main(argv=None, on_progress=None):
+def parser():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--album", help="only index photos in this album")
+    ap.add_argument("--album", action="append", help="only index photos in this album; repeat for more than one")
+    ap.add_argument("--folder", help="index images in this folder instead of the Photos library")
+    ap.add_argument("--favorites", action="store_true", help="only index Favorites")
+    ap.add_argument("--since", help="only photos taken on or after this date (YYYY-MM-DD)")
+    ap.add_argument("--until", help="only photos taken on or before this date (YYYY-MM-DD)")
+    ap.add_argument("--limit", type=int, help="cap how many photos this run considers")
+    ap.add_argument("--order", choices=("newest", "oldest", "random"), help="order used when --limit cuts the set")
+    ap.add_argument("--skip-existing", action="store_true", help="do not revisit photos that already have a caption")
+    ap.add_argument("--include-screenshots", action="store_true", help="include photos Photos marks as screenshots")
     ap.add_argument(
         "--caption-model",
         help="Ollama vision model that writes captions "
@@ -308,7 +321,11 @@ def main(argv=None, on_progress=None):
         action="store_true",
         help="rebuild the keyword index from text already stored; no captions and no Ollama",
     )
-    args = ap.parse_args(argv)
+    return ap
+
+
+def main(argv=None, on_progress=None):
+    args = parser().parse_args(argv)
 
     # connect() is what creates the data directory, but the lock has to be
     # taken first. Make the directory here so the first run can open the lock.
@@ -320,6 +337,7 @@ def main(argv=None, on_progress=None):
         except BlockingIOError:
             print("Another index run is in progress; exiting.")
             return {"busy": True}
+        _cancel.clear()
         if args.search_text and not args.locations:
             return _search_text_only()
         if args.locations:
@@ -522,8 +540,7 @@ def _locations_only(args):
     conn = db.connect()
     try:
         library = osxphotos.PhotosDB()
-        albums = [args.album] if args.album else None
-        photos = library.photos(movies=False, albums=albums)
+        photos = library.photos(movies=False, albums=args.album or None)
         changed = update_locations(conn, photos)
         if changed:
             _publish()
@@ -603,6 +620,290 @@ def _store(conn, photo, path, is_deriv, mod, facts, caption, cap_id, document, v
     )
 
 
+def request_cancel():
+    """Ask the running index loop to stop after the photo it is on."""
+    _cancel.set()
+
+
+def _parse_day(value, end=False):
+    if not value:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if len(text) == 10:
+        day = datetime.fromisoformat(text).replace(tzinfo=timezone.utc)
+        if end:
+            return day.replace(hour=23, minute=59, second=59)
+        return day
+    parsed = datetime.fromisoformat(text)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _photo_when(photo):
+    value = getattr(photo, "date", None)
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value
+    return None
+
+
+def is_screenshot(photo) -> bool:
+    if getattr(photo, "screenshot", False):
+        return True
+    name = str(getattr(photo, "original_filename", "") or getattr(photo, "filename", "") or "")
+    return "screenshot" in name.casefold()
+
+
+def _order_photos(photos, order):
+    if order == "random":
+        import random
+        copied = list(photos)
+        random.shuffle(copied)
+        return copied
+    reverse = order != "oldest"
+
+    def key(photo):
+        when = _photo_when(photo) or datetime.min.replace(tzinfo=timezone.utc)
+        return (when, getattr(photo, "uuid", ""))
+
+    return sorted(photos, key=key, reverse=reverse)
+
+
+def _full_library(args) -> bool:
+    return not (
+        args.album or args.folder or args.favorites or args.since or args.until or args.limit
+    )
+
+
+def apply_selection(photos, args):
+    """Date range, screenshots, order, and the max count. Library order is kept when nothing cuts the set."""
+    since = _parse_day(args.since)
+    until = _parse_day(args.until, end=True)
+    chosen = []
+    for photo in photos:
+        if not args.include_screenshots and is_screenshot(photo):
+            continue
+        when = _photo_when(photo)
+        if since or until:
+            if when is None:
+                continue
+            if since and when < since:
+                continue
+            if until and when > until:
+                continue
+        chosen.append(photo)
+    limit = args.limit if args.limit and args.limit > 0 else None
+    if args.order or limit:
+        chosen = _order_photos(chosen, args.order or "newest")
+    if limit:
+        chosen = chosen[:limit]
+    return chosen
+
+
+def _exif_date(raw):
+    if not isinstance(raw, str) or len(raw) < 10:
+        return None
+    text = raw.strip().replace(":", "-", 2)
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _exif_gps(gps):
+    if not gps:
+        return None
+    def _ratio(value):
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            if isinstance(value, tuple) and len(value) == 2 and value[1]:
+                return float(value[0]) / float(value[1])
+        return None
+    def _coord(values, ref):
+        if not values or len(values) < 3:
+            return None
+        degrees, minutes, seconds = (_ratio(part) for part in values[:3])
+        if None in (degrees, minutes, seconds):
+            return None
+        sign = -1 if ref in ("S", "W") else 1
+        return sign * (degrees + minutes / 60 + seconds / 3600)
+    lat = _coord(gps.get(2), gps.get(1))
+    lon = _coord(gps.get(4), gps.get(3))
+    if lat is None or lon is None:
+        return None
+    return (lat, lon)
+
+
+def read_exif(path):
+    """Date and GPS from the file, or (None, None)."""
+    try:
+        from PIL import Image
+        with Image.open(path) as im:
+            exif = im.getexif()
+            taken = _exif_date(exif.get(36867) or exif.get(306))
+            gps = None
+            if hasattr(exif, "get_ifd"):
+                gps = _exif_gps(exif.get_ifd(34853))
+            return taken, gps
+    except Exception:
+        return None, None
+
+
+class DiskPhoto:
+    """A picture read from a folder, with the attributes the indexer already uses."""
+
+    def __init__(self, path: Path):
+        resolved = path.resolve()
+        self.path = str(resolved)
+        self.uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, self.path))
+        self.original_filename = path.name
+        self.filename = path.name
+        taken, location = read_exif(resolved)
+        modified = datetime.fromtimestamp(resolved.stat().st_mtime, tz=timezone.utc)
+        self.date = taken or modified
+        self.date_modified = modified
+        self.location = location
+        self.labels = []
+        self.albums = []
+        self.persons = []
+        self.place = None
+        self.title = None
+        self.description = None
+        self.keywords = []
+        self.favorite = False
+        self.screenshot = "screenshot" in path.name.casefold()
+        self.hasadjustments = False
+        self.path_edited = None
+        self.path_derivatives = []
+
+
+def iter_disk_photos(folder):
+    root = Path(folder).expanduser()
+    if not root.is_dir():
+        raise RuntimeError(f"Folder not found: {root}")
+    for dirpath, _dirs, files in os.walk(root):
+        for name in sorted(files):
+            if name.startswith("."):
+                continue
+            path = Path(dirpath) / name
+            if path.suffix.casefold() not in _IMAGE_SUFFIXES:
+                continue
+            if not path.is_file():
+                continue
+            yield DiskPhoto(path)
+
+
+def collect_photos(args):
+    if args.folder:
+        photos = list(iter_disk_photos(args.folder))
+    else:
+        library = osxphotos.PhotosDB()
+        photos = list(library.photos(movies=False, albums=args.album or None))
+        if args.favorites:
+            photos = [photo for photo in photos if getattr(photo, "favorite", False)]
+    return apply_selection(photos, args)
+
+
+def library_catalog():
+    """Album and folder names with photo counts. Empty when Photos can't be opened."""
+    try:
+        library = osxphotos.PhotosDB()
+    except Exception as exc:
+        return {"available": False, "favorites": 0, "albums": [], "error": str(exc)}
+    albums = []
+    seen = set()
+    info = getattr(library, "album_info", None)
+    if callable(info):
+        try:
+            info = info()
+        except Exception:
+            info = None
+    for album in info or []:
+        title = getattr(album, "title", None) or getattr(album, "name", None)
+        if not title or title in seen:
+            continue
+        seen.add(title)
+        photos = getattr(album, "photos", None) or []
+        try:
+            count = len(photos)
+        except TypeError:
+            count = 0
+        albums.append({"name": title, "count": count, "kind": "album"})
+    folders = getattr(library, "folder_info", None)
+    if callable(folders):
+        try:
+            folders = folders()
+        except Exception:
+            folders = None
+    for folder in folders or []:
+        title = getattr(folder, "title", None) or getattr(folder, "name", None)
+        if not title or title in seen:
+            continue
+        seen.add(title)
+        photos = getattr(folder, "photos", None) or []
+        try:
+            count = len(photos)
+        except TypeError:
+            count = 0
+        albums.append({"name": title, "count": count, "kind": "folder"})
+    if not albums:
+        counts = {}
+        try:
+            listed = library.photos(movies=False)
+        except Exception:
+            listed = []
+        for photo in listed:
+            for name in getattr(photo, "albums", None) or []:
+                if isinstance(name, str) and name:
+                    counts[name] = counts.get(name, 0) + 1
+        albums = [
+            {"name": name, "count": count, "kind": "album"}
+            for name, count in sorted(counts.items())
+        ]
+    favorites = 0
+    try:
+        for photo in library.photos(movies=False):
+            if getattr(photo, "favorite", False):
+                favorites += 1
+    except Exception:
+        favorites = 0
+    return {"available": True, "favorites": favorites, "albums": albums}
+
+
+def preview_selection(args):
+    """How many photos match, and a caption-time estimate. Does not call Ollama."""
+    photos = collect_photos(args)
+    conn = db.connect()
+    try:
+        described = {
+            uuid for uuid, description in conn.execute("SELECT uuid, description FROM photos")
+            if description
+        }
+        average, measured = db.caption_average()
+    finally:
+        conn.close()
+    if args.skip_existing:
+        will_caption = sum(1 for photo in photos if photo.uuid not in described)
+    else:
+        will_caption = len(photos)
+    return {
+        "count": len(photos),
+        "will_caption": will_caption,
+        "seconds_each": round(average, 2),
+        "minutes": round(will_caption * average / 60, 1),
+        "model": captioner.DEFAULT_CAPTION_MODEL,
+        "measured": measured,
+    }
+
+
 def _run(args, on_progress=None):
     conn = db.connect()
     try:
@@ -622,9 +923,7 @@ def _run(args, on_progress=None):
         cap_model = captioner.resolve_model(args.caption_model)
         cap_id = captioner.caption_id(cap_model)
 
-        library = osxphotos.PhotosDB()
-        albums = [args.album] if args.album else None
-        photos = library.photos(movies=False, albums=albums)
+        photos = collect_photos(args)
 
         # Refresh GPS even when the caption is already current, so a normal
         # index run backfills coordinates without calling Ollama.
@@ -653,6 +952,8 @@ def _run(args, on_progress=None):
             else:
                 vision = features_mod.due_features(stored_models, cap_model)
             derived = features_mod.due_derived(stored_models, cap_model)
+            if getattr(args, "skip_existing", False) and prev and prev[3]:
+                continue
             if kind == "caption":
                 action = "caption"
             elif kind == "embed" and (vision or derived):
@@ -680,7 +981,7 @@ def _run(args, on_progress=None):
 
         # Deletions only make sense on a full-library run.
         removed = 0
-        if not args.album:
+        if _full_library(args):
             for uuid in set(existing) - seen:
                 conn.execute("DELETE FROM photos WHERE uuid = ?", (uuid,))
                 db.delete_fts(conn, uuid)
@@ -702,9 +1003,14 @@ def _run(args, on_progress=None):
 
         done, failed, captioned, reembedded, scored = 0, 0, 0, 0, 0
         caption_time = 0.0
+        cancelled = False
         if todo:
             start = time.time()
             for kind, photo, path, is_deriv, mod, facts, prev, due in todo:
+                if _cancel.is_set():
+                    cancelled = True
+                    print("Cancelled.", flush=True)
+                    break
                 if kind == "derive":
                     wrote = _refresh_derived(conn, photo, cap_model)
                     if not wrote:
@@ -796,6 +1102,7 @@ def _run(args, on_progress=None):
                 if kind == "caption":
                     captioned += 1
                     caption_time += seconds
+                    db.note_caption_seconds(seconds)
                     remaining = n_caption - captioned
                     average = caption_time / captioned
                     eta = f", about {_fmt_eta(average * remaining)} left" if remaining else ""
@@ -824,12 +1131,19 @@ def _run(args, on_progress=None):
                     _publish()
 
             elapsed = max(time.time() - start, 1e-6)
-            print(
-                f"Done. {captioned} captioned, {reembedded} re-embedded, "
-                f"{scored} scored, {failed} failed. "
-                f"({done / elapsed:.2f}/s)",
-                flush=True,
-            )
+            if cancelled:
+                print(
+                    f"Stopped. {captioned} captioned, {reembedded} re-embedded, "
+                    f"{scored} scored, {failed} failed.",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"Done. {captioned} captioned, {reembedded} re-embedded, "
+                    f"{scored} scored, {failed} failed. "
+                    f"({done / elapsed:.2f}/s)",
+                    flush=True,
+                )
 
         if done or removed or scored or located:
             _publish()
@@ -843,6 +1157,7 @@ def _run(args, on_progress=None):
             "removed": removed,
             "unavailable": unavailable,
             "locations": located,
+            "cancelled": cancelled,
         }
     finally:
         conn.close()
