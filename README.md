@@ -2,7 +2,18 @@
 
 Search an Apple Photos library with plain text. The app runs entirely on your Mac. While indexing, a local Gemma vision model writes a description of each photo. EmbeddingGemma embeds that description, SQLite stores the vector and the text, and a search page on localhost matches a query against those vectors. A keyword index over the same text boosts exact names, places, and words that appear in the picture.
 
-The page has a search box and a tab for each feature. **Search** matches the caption. Screenshots, receipts, documents, whiteboards, and memes are hidden until you turn on **Show screenshots and documents**. **Most aesthetic**, **Keepers**, and **Technical** browse numeric scores (technical quality is lowest first, so the duds are at the top). **Scenes** and **People & vibe** browse with category chips. **Screenshots & docs** lists the flagged captures. **Wallpapers** is a derived list: high aesthetic score, high technical score, and no people.
+The page is a search box, a row of category pills, and a photo grid. **Index** sits in the corner. A pill with no text query browses that category, best photos first (higher aesthetic score, then higher keeper score). A text query uses the default caption ranking inside the selected category. The filter and boost parameters below stay on the API; the page does not send them.
+
+| Pill | Which photos |
+|---|---|
+| All | Everything except screenshots and documents |
+| Best shots | Keeper score 7 or higher. If keeper was never scored, aesthetic at least 8 and technical at least 7 |
+| Wallpapers | The derived wallpaper rule (aesthetic at least 8, technical at least 7, no people) |
+| People | People count is solo, couple, or group, or Photos has a face name on the photo |
+| Scenery | Scene is `nature`, `city`, or `travel` |
+| Screenshots & docs | Capture is screenshot, receipt, document, whiteboard, or meme |
+
+Those captures stay out of All and every other pill. The scene values the model can return are `food`, `nature`, `city`, `travel`, `pets`, `events`, and `other`.
 
 The size target is 10k to 50k photos. At that size a brute-force scan of one numpy matrix is a few milliseconds, so there is no vector index. The database is about 3 KB per photo for the vector, plus the caption and one small feature row. Thumbnails are about 40 KB each.
 
@@ -21,7 +32,7 @@ The size target is 10k to 50k photos. At that size a brute-force scan of one num
 
 Ollama runs both models. This process never loads weights, so the virtualenv stays small and there is no PyTorch install. Every Ollama URL is `http://127.0.0.1:11434`.
 
-`python index.py` is its own process. **Index now** runs that same indexer on a background thread inside the server. Caption and score requests are HTTP calls on that thread, so search keeps answering while a run is in progress. Each photo is committed on its own. Every 10 committed photos, and again at the end of the run, the indexer updates `index.version`. The next search or feature browse reloads from that.
+`python index.py` is its own process. The corner **Index** button runs that same indexer on a background thread inside the server. Caption and score requests are HTTP calls on that thread, so search keeps answering while a run is in progress. Each photo is committed on its own. Every 10 committed photos, and again at the end of the run, the indexer updates `index.version`. The next search or feature browse reloads from that.
 
 ```
 db.py            paths, schema, migration, FTS and feature rows
@@ -74,7 +85,7 @@ The order is weighted reciprocal rank fusion of two lists. The main list is cosi
 
 Image vectors are not mixed in. Direct image embeddings from this model were the weak results this pipeline replaces, and text-to-image cosine sits on a lower scale than caption cosine, so a blend would need a calibration set we do not have. The vision model already looks at the picture when it writes the caption.
 
-The number in the viewer is the caption cosine (`similarity`). Result order also reflects keyword matches and any feature boosts, so a row can sit above one with a higher cosine. `score` in the JSON is the value used for ordering: the fusion score, then the boost below.
+The page does not show scores. A text query is ordered by the fusion score. `similarity` in the JSON is the caption cosine, and `score` is the value used for ordering: the fusion score, then any boost below when those query params are set. A category with an empty query does not call the embedder. It sorts by aesthetic score, then keeper score.
 
 ### Filters
 
@@ -93,9 +104,7 @@ Hard filters run before the fusion. A photo that is missing the feature a filter
 
 With no `capture` param, known screenshots, receipts, documents, whiteboards, and memes are hidden, and a photo that has not been classified yet stays searchable. Choosing categories (`capture=none`, or `capture=none&capture=screenshot`) is a hard filter: a photo with no capture label is excluded and counted.
 
-The same params apply to `GET /api/features/{name}`, so a feature tab can narrow with the same controls. Boosts are search-only.
-
-The page writes these onto the query string, so a search can be reloaded or shared. Active filters are chips; removing a chip clears that param.
+The same params apply to `GET /api/features/{name}`. Boosts are search-only. The page does not send filters or boosts. A category is `view` (`all`, `best`, `wallpapers`, `people`, `scenery`, `captures`), and the page keeps `view` and `q` in the address bar.
 
 ### Boosts
 
@@ -214,9 +223,9 @@ Replies are parsed as JSON. Markdown fences, a sentence before the object, a str
 
 Each feature is a row in `photo_features` (`uuid`, `name`, `score`, `reason`, `category`, `flag`, `detail`, `model`). `score_type` on the registry is `number`, `category`, `boolean`, or `record`. `detail` holds the JSON payload. A new feature does not need a new column.
 
-`GET /api/features` lists the registry. `GET /api/features/{name}` browses it. Numeric tabs sort by `sort` (`desc` for aesthetic and keepers, `asc` for technical). Category tabs take `?category=`. The screenshot tab and the wallpaper tab list only the flagged rows. The score, category, or people summary is the badge. The reason is the hover text and a line in the detail view.
+`GET /api/features` lists the registry. `GET /api/features/{name}` browses it. Numeric features sort by `sort` (`desc` for aesthetic and keepers, `asc` for technical). Category features take `?category=`. The capture and wallpaper lists include only the flagged rows. The page does not show those scores.
 
-The vision model is the caption model. Change it with `PHOTOSEARCH_CAPTION_MODEL` or `python index.py --caption-model gemma3:12b`. The server's **Index now** button uses the environment of the server process. `gemma3:12b` and `gemma3:27b` are the larger vision tags when 4B captions or scores are too thin. `gemma3:270m` and `gemma3:1b` are text-only and cannot caption or score.
+The vision model is the caption model. Change it with `PHOTOSEARCH_CAPTION_MODEL` or `python index.py --caption-model gemma3:12b`. The server's **Index** button uses the environment of the server process. `gemma3:12b` and `gemma3:27b` are the larger vision tags when 4B captions or scores are too thin. `gemma3:270m` and `gemma3:1b` are text-only and cannot caption or score.
 
 ## Requirements
 
@@ -269,9 +278,9 @@ python index.py                          # full library
 uvicorn server:app --host 127.0.0.1 --port 8000
 ```
 
-Open http://127.0.0.1:8000. Once the server is up, **Index now** on that page runs the indexer for you. The terminal commands above do the same work.
+Open http://127.0.0.1:8000. Once the server is up, **Index** in the corner runs the indexer for you. The terminal commands above do the same work.
 
-Captioning is much slower than the old image embedding. Each photo is one vision request for the caption and one for the aesthetic score, and the log prints each of those with its time, a running average, and an estimate for the captions still to go. Time an album and extrapolate. Later runs only touch new photos, edits, derivative upgrades, a model change, or features that were never scored.
+Captioning is much slower than the old image embedding. Each photo is one vision request that returns the caption and the due feature scores, and the log prints each of those with its time, a running average, and an estimate for the captions still to go. Time an album and extrapolate. Later runs only touch new photos, edits, derivative upgrades, a model change, or features that were never scored.
 
 An existing database from the image-embedding indexer is migrated in place. `connect()` adds the caption columns with `ALTER TABLE` and creates `photo_features` and the FTS table. Rows that have no caption are captioned on the next run, and the old image vector is replaced by the caption vector. Until that photo is captioned it still sits in the old vector space and will rank poorly. Let the run finish before you judge the results. Photos that already have a caption but no aesthetic score are scored on the next run without a new caption.
 
@@ -284,13 +293,13 @@ Caption model: gemma3:4b
   caption 1/12 ABCD… 3.2s (avg 3.2s, about 35s left)
 ```
 
-The page is a search box, a masonry grid, and a click-to-enlarge view. Hover a result for the caption. The detail view shows the full caption, the aesthetic score and reason, the date, place, people, and Apple labels.
+The page is a search box, category pills, and a masonry grid. Each photo keeps its own aspect ratio. Click a photo for the caption, the date, and the place. There are no score badges on the grid.
 
 ## Keep it updated
 
 Indexing is on demand. Nothing runs on a timer.
 
-With the server up, use **Index now** (it reads **Re-index** once the library has been indexed). The button calls `POST /api/index`, stays disabled while the job runs, and polls `GET /api/index/status` until the job succeeds or fails. While the job runs, the status line shows how many photos are done and how long the last one took. It then refreshes the photo count, the current search, or the feature tab you are on.
+With the server up, use **Index**. The button calls `POST /api/index`, stays disabled while the job runs, and polls `GET /api/index/status` until the job succeeds or fails. While the job runs, the status line shows how many photos are done. It then reloads the category you are viewing.
 
 `POST /api/index` returns as soon as the run has been accepted. The body may be empty. An optional album limits the run, either as JSON (`{"album": "Favorites"}`) or as a query parameter (`?album=Favorites`). Omit it to index the whole library. The response is `202 Accepted` when a run starts, and `409 Conflict` with `{"detail": "An index job is already running"}` when one is already in progress.
 
@@ -405,22 +414,22 @@ What the suite covers:
 - Search order follows caption cosine, and a keyword hit in the caption is fused above a higher cosine that does not share the word. `min_aesthetic` drops photos below the bar. `/api/features/aesthetic` sorts by score.
 - The server reloads when `index.version` changes, and not merely because a row was committed.
 - An empty index returns 0 results and does not contact the embedder. If Ollama is down and the index is not empty, `/api/search` returns 503. The page shows that text.
-- `/` and `/thumbs/...` are served. The page has the search box, the feature tabs, and the aesthetic minimum.
+- `/` and `/thumbs/...` are served. The page has the search box, the category pills, and no boost controls. `view` browses a category without a query and hides screenshots outside Screenshots & docs.
 
 ### Manual testing checklist
 
 These need a real Mac, a Photos library, and Ollama. The Linux suite cannot see them.
 
 - Index one album, search for something you know is in it, and confirm it shows up near the top. Open it and read the caption.
-- Open **Most aesthetic** and confirm the highest scores are the photographs you would actually print, and that each one shows a reason.
-- Search again with minimum aesthetic 8 and confirm the casual snapshots drop out.
+- Open **Best shots** with an empty search and confirm the photographs you would actually print are the ones that remain.
+- Open **Screenshots & docs** and confirm those stay out of **All**.
 - Edit a photo in Photos (a heavy crop works well), run the indexer, and confirm the log says 1 to caption and the thumbnail updates.
 - Delete a test photo, run the indexer, and confirm the row count drops by 1.
-- Click Index now, wait for the finished message, and search for a photo you know was added. The status line should count photos while it runs.
+- Click Index, wait for the finished message, and search for a photo you know was added. The status line should count photos while it runs.
 - Run `index.py` twice at once, or start it while a server job is running. The second one should refuse to overlap.
 - Kill the indexer halfway through a big run, start it again, and confirm it picks up where it left off. Search during the run should keep working.
 - Open a HEIC photo in the viewer to confirm the server converts it.
-- If the server is started by launchd, trigger Index now and confirm the library opens. A Full Disk Access failure shows up as the job's error, not as an empty search.
+- If the server is started by launchd, trigger Index and confirm the library opens. A Full Disk Access failure shows up as the job's error, not as an empty search.
 - Quit Ollama and run the indexer. It should exit with the "Can't reach Ollama" message and write nothing.
 - Search for a place name or a person's name from Photos, and for a word you can read in a picture.
 
@@ -429,6 +438,6 @@ These need a real Mac, a Photos library, and Ollama. The Linux suite cannot see 
 1. **A larger vision model** when 4B captions or scores are too vague. `PHOTOSEARCH_CAPTION_MODEL=gemma3:12b` or `gemma3:27b`. The stored model ids re-caption and re-score on the next run.
 2. **Filters.** Dates and place names are already stored. Add `from`/`to` on the query and filter the candidate rows before the dot product.
 3. **Dedicated OCR** for screenshots and documents. The caption transcribes text that is clearly readable and misses small print.
-4. **More features.** A new `Feature` in `features.py` is enough. The next index run backfills it. The tab appears from `GET /api/features`.
+4. **More features.** A new `Feature` in `features.py` is enough. The next index run backfills it. `GET /api/features` lists it. The page's pills use the features already stored.
 5. **Video.** Sample 3 to 5 frames per video, caption each, and score the video by its best frame.
 6. **Native app.** Port to Swift with PhotoKit. `PHPersistentChangeToken` replaces the full metadata scan with a "what changed since last time" query.

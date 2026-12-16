@@ -239,6 +239,78 @@ def blend_score(fused: float, item, boosts: dict) -> float:
     return fused * (1.0 + extra)
 
 
+# The page's category pills. Screenshots and documents stay out of every
+# view except "captures". Scene values in the registry are food, nature,
+# city, travel, pets, events, and other. Scenery is the place-like ones.
+KEEPER_BEST = 7
+SCENERY_SCENES = frozenset({"nature", "city", "travel"})
+VIEWS = ("all", "best", "wallpapers", "people", "scenery", "captures")
+
+
+def _people_count(item) -> str | None:
+    return _people_value(item, "count")
+
+
+def is_capture(item) -> bool:
+    return _capture_category(item) in features_mod.CAPTURE_HIDDEN
+
+
+def is_best_shot(item) -> bool:
+    """Keeper score of 7 or more. If keeper was never scored, fall back to a strong photo."""
+    keeper = _numeric_score(item, "keeper")
+    if keeper is not None:
+        return keeper >= KEEPER_BEST
+    aesthetic = _numeric_score(item, "aesthetic")
+    technical = _numeric_score(item, "technical")
+    if aesthetic is None or technical is None:
+        return False
+    return aesthetic >= 8 and technical >= 7
+
+
+def is_wallpaper(item) -> bool:
+    return _feature(item, "wallpaper").get("flag") is True
+
+
+def has_people(item) -> bool:
+    named = item.get("persons") or []
+    if any(isinstance(name, str) and name.strip() for name in named):
+        return True
+    return _people_count(item) in {"solo", "couple", "group"}
+
+
+def is_scenery(item) -> bool:
+    return _category(item, "scene") in SCENERY_SCENES
+
+
+def in_view(item, view: str) -> bool:
+    if view == "captures":
+        return is_capture(item)
+    if is_capture(item):
+        return False
+    if view == "all":
+        return True
+    if view == "best":
+        return is_best_shot(item)
+    if view == "wallpapers":
+        return is_wallpaper(item)
+    if view == "people":
+        return has_people(item)
+    if view == "scenery":
+        return is_scenery(item)
+    return False
+
+
+def browse_key(item):
+    """Best first when there is no text query: aesthetic, then keeper, then uuid."""
+    aesthetic = _numeric_score(item, "aesthetic")
+    keeper = _numeric_score(item, "keeper")
+    return (
+        -(aesthetic if aesthetic is not None else -1),
+        -(keeper if keeper is not None else -1),
+        item.get("uuid") or "",
+    )
+
+
 def apply_boosts(hits: list[dict], boosts: dict) -> list[dict]:
     """Re-rank fused hits. Order is unchanged when every boost is 0."""
     if not hits:

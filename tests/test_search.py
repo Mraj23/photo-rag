@@ -87,6 +87,48 @@ def test_hard_filter_drops_missing_values_and_a_boost_does_not():
     assert [hit["uuid"] for hit in untouched] == ["low", "high", "bare"]
 
 
+def test_views_hide_screenshots_except_in_captures():
+    photo = {
+        "uuid": "ridge",
+        "persons": [],
+        "features": {
+            "keeper": {"score": 8},
+            "aesthetic": {"score": 9},
+            "technical": {"score": 8},
+            "wallpaper": {"flag": True},
+            "people": {"detail": {"count": "none"}},
+            "scene": {"category": "nature"},
+            "capture": {"category": "none"},
+        },
+    }
+    shot = {
+        "uuid": "screen",
+        "persons": [],
+        "features": {
+            "keeper": {"score": 2},
+            "aesthetic": {"score": 3},
+            "scene": {"category": "other"},
+            "capture": {"category": "screenshot"},
+        },
+    }
+    named = {"uuid": "sam", "persons": ["Sam"], "features": {"capture": {"category": "none"}, "scene": {"category": "city"}}}
+    city = {"uuid": "street", "persons": [], "features": {"scene": {"category": "city"}, "capture": {"category": "none"}}}
+    food = {"uuid": "lunch", "persons": [], "features": {"scene": {"category": "food"}, "capture": {"category": "none"}}}
+    fallback = {
+        "uuid": "print",
+        "persons": [],
+        "features": {"aesthetic": {"score": 8}, "technical": {"score": 7}, "capture": {"category": "none"}},
+    }
+    rows = [photo, shot, named, city, food, fallback]
+    assert [item["uuid"] for item in rows if search.in_view(item, "all")] == ["ridge", "sam", "street", "lunch", "print"]
+    assert [item["uuid"] for item in rows if search.in_view(item, "best")] == ["ridge", "print"]
+    assert [item["uuid"] for item in rows if search.in_view(item, "wallpapers")] == ["ridge"]
+    assert [item["uuid"] for item in rows if search.in_view(item, "people")] == ["sam"]
+    assert [item["uuid"] for item in rows if search.in_view(item, "scenery")] == ["ridge", "sam", "street"]
+    assert [item["uuid"] for item in rows if search.in_view(item, "captures")] == ["screen"]
+    assert search.browse_key(photo) < search.browse_key(food)
+
+
 def test_fuse_can_surface_a_keyword_outside_the_vector_pool(monkeypatch):
     monkeypatch.setattr(search, "VECTOR_POOL", 1)
     meta = [{"uuid": "near"}, {"uuid": "named"}]

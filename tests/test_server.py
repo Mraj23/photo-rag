@@ -70,6 +70,41 @@ def test_search_validation(client):
     assert client.get("/api/search").status_code == 422
     assert client.get("/api/search", params={"q": ""}).status_code == 422
     assert client.get("/api/search", params={"q": "a", "k": 501}).status_code == 422
+    assert client.get("/api/search", params={"view": "nope"}).status_code == 422
+
+
+def test_view_browse_is_best_first_and_hides_screenshots(client):
+    import server
+
+    _insert("plain", _unit(0), description="a street", date="2020-01-01T00:00:00+00:00")
+    _insert("fine", _unit(1), description="a ridge at dusk", date="2024-06-01T00:00:00+00:00")
+    _insert("shot", _unit(2), description="a settings screen")
+    conn = db.connect()
+    try:
+        db.upsert_feature(conn, "plain", "aesthetic", "test", score=3, reason="")
+        db.upsert_feature(conn, "plain", "capture", "test", category="none", flag=0)
+        db.upsert_feature(conn, "fine", "aesthetic", "test", score=9, reason="Clear light.")
+        db.upsert_feature(conn, "fine", "keeper", "test", score=8, reason="")
+        db.upsert_feature(conn, "fine", "capture", "test", category="none", flag=0)
+        db.upsert_feature(conn, "fine", "scene", "test", category="nature")
+        db.upsert_feature(conn, "shot", "capture", "test", category="document", flag=1)
+        db.upsert_feature(conn, "shot", "aesthetic", "test", score=10, reason="")
+        conn.commit()
+    finally:
+        conn.close()
+    db.VERSION_FILE.write_text("v-views")
+
+    body = client.get("/api/search", params={"view": "all"}).json()
+    assert [hit["uuid"] for hit in body["results"]] == ["fine", "plain"]
+    assert body["total"] == 2
+    assert body["results"][0]["description"] == "a ridge at dusk"
+    assert server._embedder is None
+
+    scenery = client.get("/api/search", params={"view": "scenery"}).json()
+    assert [hit["uuid"] for hit in scenery["results"]] == ["fine"]
+
+    docs = client.get("/api/search", params={"view": "captures"}).json()
+    assert [hit["uuid"] for hit in docs["results"]] == ["shot"]
 
 
 def test_search_ranks_by_cosine_and_stats(client, monkeypatch):
@@ -286,7 +321,7 @@ def test_static_and_thumbs_mounts(client):
     page = client.get("/")
     assert page.status_code == 200
     assert "text/html" in page.headers["content-type"]
-    assert "Describe a photo" in page.text
+    assert "Search your photos" in page.text
     assert "Photo search" in page.text
 
     thumb = db.THUMB_DIR / "abc.jpg"
@@ -299,17 +334,20 @@ def test_static_and_thumbs_mounts(client):
     missing = client.get("/thumbs/missing.jpg")
     assert missing.status_code == 404
     assert 'id="indexBtn"' in page.text
-    assert "Index now" in page.text
+    assert ">Index<" in page.text
     assert "/api/index" in page.text
     assert 'id="viewerCaption"' in page.text
-    assert "p.description" in page.text
-    assert 'id="tabs"' in page.text
-    assert "min_aesthetic" in page.text
-    assert "boost_aesthetic" in page.text
-    assert 'id="wallpaperOnly"' in page.text
-    assert "Prefer sharp" in page.text
-    assert 'id="chips"' in page.text
-    assert "/api/features" in page.text
+    assert "photo.description" in page.text
+    assert "Best shots" in page.text
+    assert "Wallpapers" in page.text
+    assert "Screenshots" in page.text
+    assert 'data-view="scenery"' in page.text
+    assert "boost_aesthetic" not in page.text
+    assert "columns:" in page.text
+    assert "height: auto" in page.text
+    assert "aspect-ratio: 1" not in page.text
+    assert "object-fit: cover" not in page.text
+    assert 'id="indexBtn"' in page.text
 
 
 def _wait_index(client, timeout=10):
