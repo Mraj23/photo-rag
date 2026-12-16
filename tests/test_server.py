@@ -187,7 +187,7 @@ def test_search_ranks_by_cosine_and_stats(client, monkeypatch):
 
 def test_keyword_match_promotes_a_weaker_caption(client, monkeypatch):
     import server
-    from search import KEYWORD_WEIGHT
+    from search import EXACT_TIER, EXACT_VECTOR_WEIGHT, KEYWORD_WEIGHT
 
     _insert("a", _unit(0), description="a snowy mountain and pine trees",
             document="a snowy mountain and pine trees")
@@ -216,7 +216,7 @@ def test_keyword_match_promotes_a_weaker_caption(client, monkeypatch):
     assert body["results"][0]["place"] == "Carmel"
     assert body["results"][0]["persons"] == ["Sam"]
     assert body["results"][0]["similarity"] == 0.2
-    expected = 1 / (RRF_K + 2) + KEYWORD_WEIGHT / (RRF_K + 1)
+    expected = EXACT_TIER + EXACT_VECTOR_WEIGHT / (RRF_K + 2) + KEYWORD_WEIGHT / (RRF_K + 1)
     assert body["results"][0]["score"] == round(expected, 4)
     # The best semantic match is still ahead of a photo the keywords miss.
     assert body["results"][1]["uuid"] == "a"
@@ -381,6 +381,7 @@ def test_static_and_thumbs_mounts(client):
     assert 'data-view="scenery"' in page.text
     assert 'data-pane="map"' in page.text
     assert "ne_110m_countries.geojson" in page.text
+    assert 'createElement("mark")' in page.text
     assert "boost_aesthetic" not in page.text
     assert "columns:" in page.text
     assert ".tile img { display: block; width: 100%; height: auto; }" in page.text

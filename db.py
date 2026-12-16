@@ -32,14 +32,28 @@ CREATE TABLE IF NOT EXISTS photos (
 
 # Standalone FTS table (not an external-content table). INSERT OR REPLACE on
 # photos can change rowids, and a content-sync table would have to track that.
-# The document text is small next to the vectors.
+# Each column is a field the query can weight on its own. porter stems words,
+# unicode61 folds case, and prefix indexes 2- and 3-character prefixes.
 FTS_SCHEMA = """
 CREATE VIRTUAL TABLE IF NOT EXISTS photos_fts USING fts5(
     uuid UNINDEXED,
-    document,
-    tokenize = 'porter unicode61'
+    description,
+    place,
+    albums,
+    persons,
+    scene,
+    people,
+    capture,
+    text,
+    dates,
+    tokenize = 'porter unicode61',
+    prefix = '2 3'
 );
 """
+FTS_COLUMNS = [
+    "uuid", "description", "place", "albums", "persons",
+    "scene", "people", "capture", "text", "dates",
+]
 
 # One row per photo per feature. Adding a feature is a new name in the
 # registry, not a new column.
@@ -91,8 +105,9 @@ def connect() -> sqlite3.Connection:
     conn.execute("PRAGMA busy_timeout=5000")
     conn.executescript(SCHEMA)
     _migrate(conn)
-    conn.executescript(FTS_SCHEMA)
     conn.executescript(FEATURES_SCHEMA)
+    if ensure_fts(conn):
+        conn.commit()
     return conn
 
 
@@ -109,13 +124,39 @@ def _migrate(conn: sqlite3.Connection):
                 conn.execute(f"ALTER TABLE photo_features ADD COLUMN {name} {decl}")
 
 
-def upsert_fts(conn: sqlite3.Connection, uuid: str, document: str):
+def ensure_fts(conn: sqlite3.Connection) -> bool:
+    """Create or rebuild the keyword index when the column list is old.
+
+    The rebuild reads photos and photo_features only. It does not caption
+    and it does not call Ollama. Returns True when it rewrote the table.
+    """
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    if "photos_fts" in tables:
+        cols = [row[1] for row in conn.execute("PRAGMA table_info(photos_fts)")]
+        if cols == FTS_COLUMNS:
+            return False
+    conn.execute("DROP TABLE IF EXISTS photos_fts")
+    conn.executescript(FTS_SCHEMA)
+    from search import backfill_fts
+    backfill_fts(conn)
+    return True
+
+
+def upsert_fts(conn: sqlite3.Connection, uuid: str, document: str | None = None, **fields) -> bool:
+    """Write one keyword row. A bare string is stored as the description."""
+    if not fields:
+        fields = {"description": document or ""}
+    values = [(fields.get(name) or "") for name in FTS_COLUMNS if name != "uuid"]
     conn.execute("DELETE FROM photos_fts WHERE uuid = ?", (uuid,))
-    if document:
-        conn.execute(
-            "INSERT INTO photos_fts (uuid, document) VALUES (?, ?)",
-            (uuid, document),
-        )
+    if not any(value.strip() for value in values):
+        return False
+    columns = [name for name in FTS_COLUMNS if name != "uuid"]
+    conn.execute(
+        "INSERT INTO photos_fts (uuid, " + ", ".join(columns) + ") "
+        "VALUES (" + ", ".join("?" for _ in range(len(columns) + 1)) + ")",
+        (uuid, *values),
+    )
+    return True
 
 
 def delete_fts(conn: sqlite3.Connection, uuid: str):

@@ -159,6 +159,7 @@
   }
   dialog img { display: block; width: 100%; max-height: 72vh; object-fit: contain; background: #111; }
   .caption { margin: 0; padding: 16px 18px 0; font-size: 15px; }
+  mark { background: #f3e6b3; color: inherit; border-radius: 2px; padding: 0 1px; }
   .details { margin: 0; padding: 6px 18px 16px; color: var(--muted); font-size: 13px; }
   .map-frame {
     position: relative;
@@ -497,6 +498,42 @@
     return button;
   }
 
+  function queryTerms(text) {
+    const phrases = [...String(text || "").matchAll(/"([^"]+)"/g)]
+      .map(match => match[1].trim()).filter(Boolean);
+    const rest = String(text || "").replace(/"[^"]*"/g, " ");
+    const stop = new Set("a an the of in on at to for and or with from by into over under".split(" "));
+    const words = [];
+    const seen = new Set();
+    for (const word of rest.match(/[^\W_]+/gu) || []) {
+      const key = word.toLocaleLowerCase();
+      if (key.length < 2 || stop.has(key) || seen.has(key)) continue;
+      seen.add(key);
+      words.push(word);
+    }
+    return [...phrases, ...words].sort((a, b) => b.length - a.length);
+  }
+
+  function fillText(el, text, query) {
+    const terms = queryTerms(query);
+    if (!text || !terms.length) {
+      el.textContent = text || "";
+      return;
+    }
+    const pattern = terms.map(term => term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
+    const re = new RegExp(pattern, "ig");
+    el.replaceChildren();
+    let last = 0;
+    for (const match of text.matchAll(re)) {
+      if (match.index > last) el.append(document.createTextNode(text.slice(last, match.index)));
+      const mark = document.createElement("mark");
+      mark.textContent = match[0];
+      el.append(mark);
+      last = match.index + match[0].length;
+    }
+    if (last < text.length) el.append(document.createTextNode(text.slice(last)));
+  }
+
   function openViewer(photo) {
     const caption = (photo.description || "").trim();
     viewerImg.alt = caption || "Photo";
@@ -508,7 +545,7 @@
     };
     full.src = `/api/image/${photo.uuid}`;
     viewerCaption.hidden = !caption;
-    viewerCaption.textContent = caption;
+    fillText(viewerCaption, caption, q.value);
     const bits = [fmtDate(photo.date), photo.place].filter(Boolean);
     viewerDetails.textContent = bits.join(" · ");
     viewer.showModal();

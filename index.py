@@ -15,6 +15,7 @@ import captioner
 import db
 import embedder
 import features as features_mod
+import search as search_text
 from captioner import CaptionError, Captioner
 from embedder import Embedder, load_image
 
@@ -302,6 +303,11 @@ def main(argv=None, on_progress=None):
         action="store_true",
         help="write GPS coordinates for photos already indexed; do not caption or call Ollama",
     )
+    ap.add_argument(
+        "--search-text",
+        action="store_true",
+        help="rebuild the keyword index from text already stored; no captions and no Ollama",
+    )
     args = ap.parse_args(argv)
 
     # connect() is what creates the data directory, but the lock has to be
@@ -314,8 +320,13 @@ def main(argv=None, on_progress=None):
         except BlockingIOError:
             print("Another index run is in progress; exiting.")
             return {"busy": True}
+        if args.search_text and not args.locations:
+            return _search_text_only()
         if args.locations:
-            return _locations_only(args)
+            result = _locations_only(args)
+            if args.search_text:
+                _search_text_only()
+            return result
         return _run(args, on_progress)
     finally:
         lock.close()
@@ -535,6 +546,28 @@ def _locations_only(args):
         conn.close()
 
 
+def _search_text_only():
+    """Fill photos_fts from the database. Does not open the Photos library."""
+    conn = db.connect()
+    try:
+        count = search_text.backfill_fts(conn)
+        conn.commit()
+        print(f"Search text: indexed {count} photos from stored fields. No model calls.", flush=True)
+        return {
+            "busy": False,
+            "seen": count,
+            "captioned": 0,
+            "reembedded": 0,
+            "scored": 0,
+            "failed": 0,
+            "removed": 0,
+            "unavailable": 0,
+            "locations": 0,
+        }
+    finally:
+        conn.close()
+
+
 def _store(conn, photo, path, is_deriv, mod, facts, caption, cap_id, document, vec):
     now = datetime.now(timezone.utc).isoformat()
     lat, lon = _location(photo)
@@ -555,7 +588,19 @@ def _store(conn, photo, path, is_deriv, mod, facts, caption, cap_id, document, v
             document,
         ),
     )
-    db.upsert_fts(conn, photo.uuid, document)
+    db.upsert_fts(
+        conn, photo.uuid,
+        **search_text.make_fields(
+            description=caption,
+            place=facts.get("place"),
+            albums=facts.get("albums"),
+            persons=facts.get("persons"),
+            labels=facts.get("labels"),
+            document=document,
+            date=facts.get("taken"),
+            **search_text.feature_bits(conn, photo.uuid),
+        ),
+    )
 
 
 def _run(args, on_progress=None):
@@ -742,6 +787,9 @@ def _run(args, on_progress=None):
                         conn, photo, path, is_deriv, mod, facts, caption, cap_id,
                         document, vector,
                     )
+                    conn.commit()
+                else:
+                    search_text.refresh_photo(conn, photo.uuid)
                     conn.commit()
 
                 done += 1
